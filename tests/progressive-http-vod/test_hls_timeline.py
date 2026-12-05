@@ -12,7 +12,10 @@ class HlsTimelineTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = SOURCE.read_text()
         cls.create = cls.text.split('NTSTATUS demuxer_create( void *arg )', 1)[1]
-        cls.seek = cls.text.split('NTSTATUS demuxer_seek( void *arg )', 1)[1]
+        # SE4-P9 (0064): the seek body lives in demuxer_seek_impl(), wrapped by demuxer_seek(); start at the impl when present.
+        seek_marker = ('NTSTATUS demuxer_seek_impl( void *arg )' if 'NTSTATUS demuxer_seek_impl( void *arg )' in cls.text
+                       else 'NTSTATUS demuxer_seek( void *arg )')
+        cls.seek = cls.text.split(seek_marker, 1)[1]
 
     def assert_probe_budget(self, create):
         condition = create.split('format = demuxer->ctx->iformat;', 1)[1].split(

@@ -1,0 +1,415 @@
+From: RTSP-on-GE development <noreply@localhost>
+Subject: [PATCH] avformat/http, avformat/hls: export the resource size and whether every playlist ended; add close_delimited_eof
+
+A caller that has to know whether reading on will reach the end of its input
+cannot learn that from libavformat. For HTTP, avio_size() returns the
+"filesize" field, which mixes a framed Content-Length with a Content-Range
+total parsed as a numeric prefix, without the response's status, its transfer
+coding or whether the two headers agree; and the read loop ends at that size
+only when the response is not chunked or the connection is kept alive. For
+HLS, the format duration comes from the first playlist's end tag alone, while
+any other variant or rendition may still be growing.
+
+Add two read-only exported options:
+
+- http "resource_size": the size of the whole resource when the response's own
+  framing states it and this reader itself ends that response's body there, -1
+  otherwise. It is the Content-Length of a 200 with no Content-Range, or the
+  total N of a 206 whose Content-Range is exactly "bytes A-B/N" (decimal
+  digits only, A <= B < N) and whose Content-Length, if any, is B-A+1.
+  Optional whitespace (space or tab) after a Content-Length or Content-Range
+  value, or after "identity", is accepted, as the reader accepts it. A chunked
+  206 keeps its total only when "chunked" is its one transfer coding, the
+  range runs to the end of the resource (B = N-1), no Content-Length is sent
+  and the connection is not marked for closing: only then does the reader stop
+  a chunked body at the total. The size must also be the offset at which the
+  reader ends the body: the Content-Length it kept for a 200, or its own
+  Content-Range first byte, last byte and total for a 206, with nothing
+  decompressed. Any other or repeated transfer coding, a content coding other
+  than identity, a malformed or repeated-and-different Content-Length, a
+  second Content-Range, any other status, a 200 delimited by the end of the
+  connection, a size of 0, the two sizes http.c already treats as placeholders
+  that live servers send (2147483647, 2000000000), and the sentinels INT64_MAX
+  and 4294967295 give -1. It is set to -1 before each response's headers are
+  read and recomputed after them, and the failed-seek rollback restores it
+  together with the file size. The value holds for the response that set it: a
+  later request on the same context (a reconnect, a seek, or a failed seek's
+  rollback to the previous connection, whose framing state is not all
+  restored) may be framed otherwise, and a caller that reads the value once
+  reads it for the response current at that time.
+
+- hls "all_playlists_finished": 1 when every playlist that can be played has
+  its end tag (EXT-X-ENDLIST), counting every variant and rendition, including
+  those that have no streams yet and could be selected later; 0 otherwise. A
+  playlist whose load or parse failed is marked broken but keeps the segments
+  it parsed before the failure, and is then still opened and reloaded, so it
+  counts like any other; only a broken playlist without segments, which is
+  never opened, is left out. It is taken once, at the end of hls_read_header().
+
+- http "close_delimited_eof" (off by default): a response that has no
+  Content-Length or Content-Range header and no transfer or content coding
+  ends only when the server closes the connection. The reader reports that
+  close as premature ("Stream ends prematurely"), and with reconnect_streamed
+  set it fetches the body again from byte 0 and delivers the replay as if it
+  continued the stream, again after every replayed body, since its retry
+  counters restart with each read call. With the option set, an orderly close
+  after at least one byte of the body ends the response: a TCP FIN, or a TLS
+  end with or without close_notify, since GnuTLS reports a bare FIN as end of
+  file too. The read returns end of file, is not retried, and the end is
+  final: the closed connection (or TLS session) is not read again. A
+  connection that has reported an error (a reset, a timeout, a TLS failure),
+  including one that a failed reconnect restores, can no longer end this way,
+  so its close stays premature and reconnects as before; an interrupt does not
+  count as an error. A close before any byte of the body, a close before a
+  declared length, and any response with a Content-Length the reader could not
+  use are handled as before. Compressed responses are not affected: their
+  reads never take the reconnect path.
+
+With close_delimited_eof unset (the default), nothing that libavformat reads,
+requests, or uses to end a response or a playlist depends on the new fields:
+they are written only by new code (the new functions, and new lines in the
+header reader, the read path and the failed-seek rollback); the read path acts
+on them in two new tests only, the end at an orderly close, which requires the
+option, and the final end, which requires a response that the option ended;
+the header line parser only passes each header to an extra observer before its
+existing handling; and the one changed statement, the premature-end test, only
+gains the condition that the option has not ended the response, which always
+holds while the option is unset. The two exported options are read-only and
+have no effect when unset; a caller reads them with av_opt_get_int() and
+AV_OPT_SEARCH_CHILDREN.
+
+No metadata can tell a plausible but false Content-Length from an honest one;
+resource_size reports what a well-formed response states.
+
+This is project-authored, not an upstream FFmpeg commit.
+---
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 73855e8..53d5bb6 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -254,6 +254,7 @@ typedef struct HLSContext {
+     int seg_max_retry;
+     AVIOContext *playlist_pb;
+     HLSCryptoContext  crypto_ctx;
++    int all_playlists_finished; /* exported only, see hls_all_playlists_finished() */
+ } HLSContext;
+ 
+ static void free_segment_dynarray(struct segment **segments, int n_segments)
+@@ -2325,6 +2326,27 @@ static int hls_close(AVFormatContext *s)
+     return 0;
+ }
+ 
++/* Whether every playlist that can be played, now or once a selection changes, has its end tag
++ * (EXT-X-ENDLIST), whether it has streams yet or not. A playlist whose load or parse failed is marked
++ * broken but keeps the segments it parsed before the failure, and is then still opened and reloaded,
++ * so it counts like any other; only a broken playlist without segments, which is never opened, is left
++ * out. Taken once, when the header has been read; only the all_playlists_finished export uses it. */
++static int hls_all_playlists_finished(const HLSContext *c)
++{
++    int i, any = 0;
++
++    for (i = 0; i < c->n_playlists; i++) {
++        const struct playlist *pls = c->playlists[i];
++
++        if (pls->broken && !pls->n_segments)
++            continue;
++        if (!pls->finished)
++            return 0;
++        any = 1;
++    }
++    return any;
++}
++
+ static int hls_read_header(AVFormatContext *s)
+ {
+     HLSContext *c = s->priv_data;
+@@ -2622,6 +2644,7 @@ static int hls_read_header(AVFormatContext *s)
+     }
+ 
+     update_noheader_flag(s);
++    c->all_playlists_finished = hls_all_playlists_finished(c);
+ 
+     return 0;
+ }
+@@ -3059,6 +3082,8 @@ static const AVOption hls_options[] = {
+         OFFSET(seg_format_opts), AV_OPT_TYPE_DICT, {.str = NULL}, 0, 0, FLAGS},
+     {"seg_max_retry", "Maximum number of times to reload a segment on error.",
+      OFFSET(seg_max_retry), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, FLAGS},
++    {"all_playlists_finished", "export whether every playlist that can be played has its end tag (EXT-X-ENDLIST)",
++     OFFSET(all_playlists_finished), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY},
+     {NULL}
+ };
+ 
+diff --git a/libavformat/http.c b/libavformat/http.c
+index ff99262..79f6c23 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -158,6 +158,18 @@ typedef struct HTTPContext {
+     int64_t sum_latency; /* divide by nb_requests */
+     int64_t max_latency;
+     int max_redirects;
++    /* Exported only, see http_update_resource_size(): nothing that reads, requests or ends a response uses these. */
++    int64_t resource_size;
++    int64_t resp_content_length; /* -1: none; -2: malformed, or contradicting another Content-Length */
++    int64_t resp_range_first, resp_range_last, resp_range_total;
++    int resp_range;              /* 0: none; 1: "bytes A-B/N" with A <= B < N; -1: anything else */
++    int resp_uncertain;          /* a Transfer-Encoding other than one "chunked", or a content coding other than identity */
++    int resp_chunked;            /* exactly one Transfer-Encoding, and it is "chunked" */
++    /* close_delimited_eof, off by default: an orderly close after body data ends a response that has no length. */
++    int close_delimited_eof;
++    int resp_close_delimited;    /* no Content-Length or Content-Range header, no transfer or content coding; a read error clears it */
++    uint64_t resp_body_bytes;    /* body bytes this response has delivered */
++    int body_complete;           /* this response ended at its orderly close */
+ } HTTPContext;
+ 
+ #define OFFSET(x) offsetof(HTTPContext, x)
+@@ -197,6 +209,7 @@ static const AVOption options[] = {
+     { "reconnect_on_network_error", "auto reconnect in case of tcp/tls error during connect", OFFSET(reconnect_on_network_error), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { "reconnect_on_http_error", "list of http status codes to reconnect on", OFFSET(reconnect_on_http_error), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, D },
+     { "reconnect_streamed", "auto reconnect streamed / non seekable streams", OFFSET(reconnect_streamed), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
++    { "close_delimited_eof", "end a response that has no Content-Length or Content-Range header and no transfer or content coding at an orderly close of the connection after body data, instead of treating that close as premature", OFFSET(close_delimited_eof), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, D },
+     { "reconnect_delay_max", "max reconnect delay in seconds after which to give up", OFFSET(reconnect_delay_max), AV_OPT_TYPE_INT, { .i64 = 120 }, 0, UINT_MAX/1000/1000, D },
+     { "reconnect_max_retries", "the max number of times to retry a connection", OFFSET(reconnect_max_retries), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, D },
+     { "reconnect_delay_total_max", "max total reconnect delay in seconds after which to give up", OFFSET(reconnect_delay_total_max), AV_OPT_TYPE_INT, { .i64 = 256 }, 0, UINT_MAX/1000/1000, D },
+@@ -206,6 +219,7 @@ static const AVOption options[] = {
+     { "reply_code", "The http status code to return to a client", OFFSET(reply_code), AV_OPT_TYPE_INT, { .i64 = 200}, INT_MIN, 599, E},
+     { "short_seek_size", "Threshold to favor readahead over seek.", OFFSET(short_seek_size), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, D },
+     { "max_redirects", "Maximum number of redirects", OFFSET(max_redirects), AV_OPT_TYPE_INT, { .i64 = MAX_REDIRECTS }, 0, INT_MAX, D },
++    { "resource_size", "export the size of the whole resource when the response framing establishes it, -1 otherwise", OFFSET(resource_size), AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, INT64_MAX, AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
+     { NULL }
+ };
+ 
+@@ -779,6 +793,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
+ 
+     s->initial_requests = s->seekable != 0 && s->initial_request_size > 0;
+     s->filesize = UINT64_MAX;
++    s->resource_size = -1;
+ 
+     s->location = av_strdup(uri);
+     if (!s->location)
+@@ -1169,6 +1184,112 @@ static void parse_cache_control(HTTPContext *s, const char *p)
+     }
+ }
+ 
++/* A size of decimal digits only, as Content-Length and Content-Range carry it; -1 otherwise. */
++static int64_t http_parse_size(const char *p, const char **end)
++{
++    const char *q = p;
++    int64_t v = 0;
++
++    for (; *q >= '0' && *q <= '9'; q++) {
++        if (v > (INT64_MAX - (*q - '0')) / 10)
++            return -1;
++        v = v * 10 + (*q - '0');
++    }
++    if (q == p)
++        return -1;
++    *end = q;
++    return v;
++}
++
++/* Where a header value ends without its trailing optional whitespace (space, tab). process_line() has already
++ * skipped the leading whitespace. The value is not modified: the header handling that follows reads it as received. */
++static const char *http_value_end(const char *p)
++{
++    const char *end = p + strlen(p);
++
++    while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
++        end--;
++    return end;
++}
++
++/* Note what a response header says about the length of its body. Only resource_size uses it. */
++static void http_note_framing(HTTPContext *s, const char *tag, const char *p)
++{
++    const char *vend = http_value_end(p), *end = p;
++    int64_t size, first = 0, last = 0, total = 0;
++
++    if (!av_strcasecmp(tag, "Content-Length")) {
++        size = http_parse_size(p, &end);
++        if (size < 0 || end != vend || s->resp_content_length == -2 ||
++            (s->resp_content_length >= 0 && s->resp_content_length != size))
++            s->resp_content_length = -2;
++        else
++            s->resp_content_length = size;
++    } else if (!av_strcasecmp(tag, "Content-Range")) {
++        if (s->resp_range || strncmp(p, "bytes ", 6) ||
++            (first = http_parse_size(p + 6, &end)) < 0 || *end != '-' ||
++            (last = http_parse_size(end + 1, &end)) < 0 || *end != '/' ||
++            (total = http_parse_size(end + 1, &end)) < 0 || end != vend ||
++            first > last || last >= total) {
++            s->resp_range = -1;
++        } else {
++            s->resp_range       = 1;
++            s->resp_range_first = first;
++            s->resp_range_last  = last;
++            s->resp_range_total = total;
++        }
++    } else if (!av_strcasecmp(tag, "Transfer-Encoding")) {
++        if (s->resp_chunked || vend - p != 7 || av_strncasecmp(p, "chunked", 7))
++            s->resp_uncertain = 1;
++        else
++            s->resp_chunked = 1;
++    } else if (!av_strcasecmp(tag, "Content-Encoding") &&
++               (vend - p != 8 || av_strncasecmp(p, "identity", 8))) {
++        s->resp_uncertain = 1;
++    }
++}
++
++/* The size of the whole resource when this response's own framing states it: a 200 whose length is its
++ * Content-Length, or a 206 whose Content-Range is "bytes A-B/N" with A <= B < N and agrees with any
++ * Content-Length. A chunked 206 keeps its total only when the range runs to the end of the resource, no
++ * Content-Length is sent and the connection stays open, the one case in which this reader stops a chunked
++ * body at the total. In every case the size must be where the reader itself will end the body (see
++ * http_buf_read()), with nothing decoded on the way. Anything else gives -1: another or a repeated
++ * transfer coding, a compressed response, one delimited by the end of the connection, an unclear or
++ * contradictory one, the two sizes that live servers send in place of one (see the Akamai and
++ * MediaGateway cases), and the sentinels INT64_MAX and 4294967295 (UINT32_MAX). This runs before the
++ * Content-Range total replaces filesize, so filesize is still the reader's Content-Length here. */
++static void http_update_resource_size(HTTPContext *s)
++{
++    int64_t size = -1;
++    uint64_t reader_end = UINT64_MAX;
++
++    if (s->resp_uncertain || s->resp_content_length == -2) {
++        size = -1;
++    } else if (s->http_code == 200 && !s->resp_range && !s->resp_chunked) {
++        size       = s->resp_content_length;
++        reader_end = s->filesize;
++    } else if (s->http_code == 206 && s->resp_range == 1 &&
++               (s->resp_chunked ? s->resp_content_length == -1 && !s->willclose &&
++                                  s->resp_range_last == s->resp_range_total - 1
++                                : s->resp_content_length == -1 ||
++                                  s->resp_content_length == s->resp_range_last - s->resp_range_first + 1)) {
++        size = s->resp_range_total;
++        if (s->off == (uint64_t)s->resp_range_first && s->range_end == (uint64_t)s->resp_range_last + 1)
++            reader_end = s->filesize_from_content_range;
++    }
++    if (size > 0 && ((uint64_t)size != reader_end || (s->chunksize != UINT64_MAX) != s->resp_chunked))
++        size = -1;
++#if CONFIG_ZLIB
++    if (s->compressed)
++        size = -1;
++#endif
++    if (size <= 0 || size == 2147483647 || size == 2000000000 ||
++        size == INT64_MAX || size == 4294967295LL)
++        size = -1;
++    s->resource_size = size;
++}
++
+ static int process_line(URLContext *h, char *line, int line_count, int *parsed_http_code)
+ {
+     HTTPContext *s = h->priv_data;
+@@ -1265,6 +1386,7 @@ static int process_line(URLContext *h, char *line, int line_count, int *parsed_h
+         p++;
+         while (av_isspace(*p))
+             p++;
++        http_note_framing(s, tag, p);
+         if (!av_strcasecmp(tag, "Location")) {
+             if ((ret = parse_location(s, p)) < 0)
+                 return ret;
+@@ -1441,6 +1563,14 @@ static int http_read_header(URLContext *h)
+     s->expires = 0;
+     s->chunksize = UINT64_MAX;
+     s->filesize_from_content_range = UINT64_MAX;
++    s->resource_size       = -1;
++    s->resp_content_length = -1;
++    s->resp_range          = 0;
++    s->resp_uncertain      = 0;
++    s->resp_chunked        = 0;
++    s->resp_close_delimited = 0;
++    s->resp_body_bytes      = 0;
++    s->body_complete        = 0;
+ 
+     for (;;) {
+         int parsed_http_code = 0;
+@@ -1472,10 +1602,21 @@ static int http_read_header(URLContext *h)
+     if (http_err)
+         return http_err;
+ 
++    http_update_resource_size(s);
++
+     // filesize from Content-Range can always be used, even if using chunked Transfer-Encoding
+     if (s->filesize_from_content_range != UINT64_MAX)
+         s->filesize = s->filesize_from_content_range;
+ 
++    /* With no Content-Length or Content-Range header and no transfer or content coding, only the close ends the body.
++     * A Content-Length the reader could not use (malformed, overflowing) is invalid framing, not a missing length. */
++    s->resp_close_delimited = s->chunksize == UINT64_MAX && s->filesize == UINT64_MAX && !s->end_off &&
++                              s->resp_content_length == -1 && !s->resp_range && !s->resp_uncertain;
++#if CONFIG_ZLIB
++    if (s->compressed)
++        s->resp_close_delimited = 0;
++#endif
++
+     if (s->seekable == -1 && s->is_mediagateway && s->filesize == 2000000000)
+         h->is_streamed = 1; /* we can in fact _not_ seek */
+ 
+@@ -1759,11 +1900,26 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+     } else {
+         uint64_t file_end   = s->end_off   ? s->end_off   : s->filesize;
+         uint64_t target_end = s->range_end ? s->range_end : file_end;
++        if (s->body_complete)
++            return AVERROR_EOF; /* the clean close was final: the closed connection (or TLS session) is not read again */
+         if ((!s->willclose || s->chunksize == UINT64_MAX) && s->off >= file_end)
+             return AVERROR_EOF;
+         if (s->off == target_end && target_end < file_end)
+             return AVERROR(EAGAIN); /* reached end of content range */
+         len = ffurl_read(s->hd, buf, size);
++        /* A connection that has reported an error (a reset, a timeout, a TLS failure) can no longer end by its close,
++         * also when a failed reconnect's rollback brings it back: its later end of file is the broken connection's, not
++         * the body's. An interrupt (AVERROR_EXIT: the caller's wake or deadline) or EAGAIN says nothing about the
++         * connection and leaves it as it was. */
++        if (len < 0 && len != AVERROR_EOF && len != AVERROR_EXIT && len != AVERROR(EAGAIN))
++            s->resp_close_delimited = 0;
++        if ((!len || len == AVERROR_EOF) && s->close_delimited_eof &&
++            s->resp_close_delimited && s->resp_body_bytes > 0) {
++            /* An orderly close after body data is the end of a response that has no length: a TCP FIN, or a TLS end
++             * with or without close_notify (GnuTLS reports a bare FIN as end of file too). The end is final (above). */
++            s->body_complete = 1;
++            return AVERROR_EOF;
++        }
+         if ((!len || len == AVERROR_EOF) &&
+             (!s->willclose || s->chunksize == UINT64_MAX) && s->off < target_end) {
+             av_log(h, AV_LOG_ERROR,
+@@ -1775,6 +1931,7 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+     }
+     if (len > 0) {
+         s->off += len;
++        s->resp_body_bytes += len;
+         if (s->chunksize > 0 && s->chunksize != UINT64_MAX) {
+             av_assert0(s->chunksize >= len);
+             s->chunksize -= len;
+@@ -1846,8 +2003,9 @@ retry:
+     while (read_ret < 0) {
+         uint64_t target = h->is_streamed ? 0 : s->off;
+         /* A chunked response of unknown size that ended with its last chunk
+-         * is complete, not premature. */
+-        bool is_premature = s->filesize > 0 && s->off < s->filesize && !s->chunkend;
++         * is complete, not premature; so is, with close_delimited_eof, a
++         * response without a length that ended at an orderly close. */
++        bool is_premature = s->filesize > 0 && s->off < s->filesize && !s->chunkend && !s->body_complete;
+ 
+         if (read_ret == AVERROR_EXIT)
+             break;
+@@ -2092,6 +2250,9 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     HTTPContext *s = h->priv_data;
+     URLContext *old_hd = NULL;
+     uint64_t old_off = s->off, old_filesize = s->filesize;
++    int64_t old_resource_size = s->resource_size;
++    int old_close_delimited = s->resp_close_delimited, old_body_complete = s->body_complete;
++    uint64_t old_body_bytes = s->resp_body_bytes;
+     uint8_t old_buf[BUFFER_SIZE];
+     int old_buf_size, ret;
+     AVDictionary *options = NULL;
+@@ -2171,6 +2332,10 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+         /* An error response's body length does not replace the entity
+          * length when rolling back to the old connection. */
+         s->filesize = old_filesize;
++        s->resource_size = old_resource_size;
++        s->resp_close_delimited = old_close_delimited;
++        s->resp_body_bytes      = old_body_bytes;
++        s->body_complete        = old_body_complete;
+         return ret;
+     }
+     av_dict_free(&options);

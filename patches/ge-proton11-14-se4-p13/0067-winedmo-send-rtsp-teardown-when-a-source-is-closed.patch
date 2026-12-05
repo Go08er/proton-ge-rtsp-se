@@ -1,0 +1,112 @@
+Subject: [SE4-P13] winedmo: send RTSP TEARDOWN when a source is closed
+
+A closed RTSP source never told its server to drop the session. The
+demuxer is destroyed after Shutdown has cancelled it, and FFmpeg's
+rtsp_read_close() sends TEARDOWN with an interrupt-checked write
+(ff_rtsp_send_cmd_async() -> ffurl_write()), which a cancelled demuxer
+refuses before anything is sent. An RTSP/TCP session ends with its
+connection, but an RTSP/UDP session is not tied to it and lives until the
+server's own timeout, sending RTP to a closed port meanwhile; a camera or
+server with a small session limit runs out of slots after a few
+open/close cycles of a player (MediaMTX's log showed "terminated" for all
+sessions of a run at server stop, none at the players' closes).
+
+demuxer_free_context() now gives an RTSP demuxer a TEARDOWN phase: the demux
+thread has been joined, so the close is single-threaded, and the interrupt
+callback reports only a 5 ms deadline while avformat_close_input() runs, so
+the one small write goes through. TEARDOWN is written without waiting for a
+reply (that is how FFmpeg sends it), so a writable socket costs one send();
+a full send buffer is bounded by a wait deadline, below. The
+wake-up pipe of the previous patch is not installed for this close: a
+readable wake fd would refuse the write again. Other formats and the
+seek path are unchanged; the close of a failed open that left a live RTSP
+context goes through the same phase.
+
+A blocking write to a socket that is not writable would still sit in FFmpeg's
+poll for a full 100 ms tick after its one check of the deadline, so the
+close also installs the same deadline as the thread's wait deadline of
+FFmpeg's network code (avformat_set_thread_wake_deadline(), added to the
+FFmpeg wake-fd companion): a writable socket sends at once, a full send
+buffer ends the wait at the budget. An earlier revision armed a timerfd for
+this and installed it as the wake fd; creating a descriptor can fail (and the
+call does not exist on every platform), and then the close fell back to the
+100 ms poll. The deadline needs no descriptor.
+
+The phase ends when the close returns, not when the demuxer is freed:
+demuxer_create() decides after a failed open whether the failure was a
+cancel or a timeout by asking the interrupt callback once the cleanup is
+done, and that answer must again come from the cancel flag and the
+open/probe deadline. Left set, the 5 ms budget made an RTSP open that ran
+into its 30 s deadline report STATUS_UNSUCCESSFUL instead of
+STATUS_IO_TIMEOUT, and an open that failed for another reason but took
+5 ms to close report STATUS_IO_TIMEOUT.
+
+Independent of the FFmpeg wake-fd patch in code, but meant to follow
+"winedmo: wake FFmpeg's blocking network waits when a source shuts down".
+
+---
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -41,6 +41,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
+ 
+ #define RTSP_OPEN_TIMEOUT_US INT64_C(30000000)
+ #define RTSP_IO_TIMEOUT_US   INT64_C(15000000)
++/* A terminal close still tells an RTSP server to drop the session (TEARDOWN is one write with no reply wait); give it this long. */
++#define RTSP_TEARDOWN_BUDGET_US INT64_C(5000)
+ #define HLS_IO_TIMEOUT_US    INT64_C(30000000)
+ #define HTTP_OPEN_TIMEOUT_US INT64_C(30000000)
+ #define HTTP_IO_TIMEOUT_US   INT64_C(15000000)
+@@ -110,6 +112,9 @@ struct demuxer
+     /* Direct URLs only: a non-blocking pipe whose read end FFmpeg's blocking waits also watch (see demuxer_abort()). */
+     int wake[2];
+     int terminal;
++    /* While set (an absolute av_gettime_relative() time), the interrupt callback reports only this deadline: the bounded TEARDOWN of
++     * a terminal close (see demuxer_free_context()). */
++    INT64 teardown_deadline;
+ 
+     AVPacket *last_packet; /* last read packet */
+     struct stream *last_stream; /* last read packet stream */
+@@ -127,6 +132,7 @@ static int demuxer_interrupt_callback( v
+     struct demuxer *demuxer = opaque;
+     INT64 deadline;
+ 
++    if ((deadline = __atomic_load_n( &demuxer->teardown_deadline, __ATOMIC_RELAXED ))) return av_gettime_relative() >= deadline;
+     if (__atomic_load_n( &demuxer->cancelled, __ATOMIC_ACQUIRE )) return 1;
+     deadline = __atomic_load_n( &demuxer->deadline, __ATOMIC_RELAXED );
+     return deadline && av_gettime_relative() >= deadline;
+@@ -1266,9 +1272,31 @@ static void demuxer_free_context( struct
+         /* Do not renew an expired open/probe deadline during failure cleanup. */
+         if (demuxer->io_timeout && !__atomic_load_n( &demuxer->deadline, __ATOMIC_RELAXED ))
+             demuxer_set_deadline( demuxer, demuxer->io_timeout );
+-        demuxer_enter_ffmpeg( demuxer );
+-        avformat_close_input( &demuxer->ctx );
+-        demuxer_leave_ffmpeg( demuxer );
++        if (demuxer->ctx->iformat && !strcmp( demuxer->ctx->iformat->name, "rtsp" ))
++        {
++            /* The demux thread is gone, so this close is single-threaded. rtsp_read_close() sends TEARDOWN through the interrupt-checked
++             * write, which a cancelled demuxer would refuse, leaving the server session (RTSP/UDP ones are not tied to the connection)
++             * to time out. Let that one write through for a few ms. FFmpeg checks the interrupt callback before a blocking write and then
++             * polls for up to a full 100 ms tick, so the callback's deadline alone does not bound a write to a socket that is not writable:
++             * the same deadline is installed as the thread's wait deadline, which ends that poll when the budget is spent (a writable socket
++             * sends at once). The wake-up pipe of the previous patch is not installed for this close, a readable wake fd would refuse the
++             * write again. Neither needs a descriptor, so nothing here can fail for lack of one. */
++            INT64 deadline = av_gettime_relative() + RTSP_TEARDOWN_BUDGET_US;
++
++            __atomic_store_n( &demuxer->teardown_deadline, deadline, __ATOMIC_RELAXED );
++            avformat_set_thread_wake_deadline( deadline );
++            avformat_close_input( &demuxer->ctx );
++            avformat_set_thread_wake_deadline( 0 );
++            /* The phase ends with the close. demuxer_create() asks the interrupt callback after a failed open whether the failure was a
++             * cancel or a timeout, and the callback must again report the cancel flag and the open/probe deadline, not this budget. */
++            __atomic_store_n( &demuxer->teardown_deadline, 0, __ATOMIC_RELAXED );
++        }
++        else
++        {
++            demuxer_enter_ffmpeg( demuxer );
++            avformat_close_input( &demuxer->ctx );
++            demuxer_leave_ffmpeg( demuxer );
++        }
+     }
+     else
+     {

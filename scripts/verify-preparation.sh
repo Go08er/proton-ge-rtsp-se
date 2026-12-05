@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_DIR="${SOURCE_DIR:-$ROOT_DIR/sources/ge-proton11}"
 PATCH_SERIES="$ROOT_DIR/patches/series"
 WOW64_PROBE="$ROOT_DIR/patches/candidates/0001-winedmo-use-destroy-params-for-wow64-demuxer.patch"
-PROTON_LAUNCHER_PATCH=""
+PROTON_LAUNCHER_PATCHES=""
 # shellcheck source=pinned-ge-common.sh
 source "$ROOT_DIR/scripts/pinned-ge-common.sh"
 
@@ -160,7 +160,7 @@ fi
 
 pinned_ge_load_config
 # Selected by the pin's launcher policy; empty for the unmodified upstream launcher.
-PROTON_LAUNCHER_PATCH="$(pinned_ge_launcher_patch_file)"
+PROTON_LAUNCHER_PATCHES="$(pinned_ge_launcher_patch_files)"
 [[ "$PIN_SCHEMA_VERSION" == 5 ]] \
   || fail "selected security-refresh build does not use pin schema 5"
 [[ "$PINNED_GE_HAS_RETAINED_RESUME" == 0 ]] \
@@ -1165,10 +1165,383 @@ case "$PIN_ID" in
         && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
       || fail "SE4-P7 requires its exact legacy DXVK commit, tree, version tag and nested pins"
     pinned_ge_dxvk_legacy_makefile_patch >/dev/null
-    [[ -f "$PROTON_LAUNCHER_PATCH" && ! -L "$PROTON_LAUNCHER_PATCH" \
-        && "$PROTON_LAUNCHER_PATCH" == "$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch" \
-        && "$(pinned_ge_launcher_patch_sha256)" == "$(pinned_ge_sha256 "$PROTON_LAUNCHER_PATCH")" ]] \
+    [[ -f "$PROTON_LAUNCHER_PATCHES" && ! -L "$PROTON_LAUNCHER_PATCHES" \
+        && "$PROTON_LAUNCHER_PATCHES" == "$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch" \
+        && "$(pinned_ge_launcher_patch_sha256)" == "$(pinned_ge_sha256 "$PROTON_LAUNCHER_PATCHES")" ]] \
       || fail "SE4-P7 requires the carried dxvk-legacy launcher patch"
+    ;;
+  ge-proton11-12-se4-p8)
+    # SE4-P8 (2026-11-20): SE4-P7 (pin, FFmpeg modules, dual DXVK) with PIN_ID and PIN_BUILD_NAME changed.
+    # The Wine series is SE4-P7's 36 patches plus whichever of 0049-0052 are final at the freeze
+    # (digest below). The launcher policy is dxvk-legacy (0002 only) or dxvk-legacy-verified (0002 then
+    # 0003). The two digest-derived lines are rewritten by work/se4p8-dev-20261120/phase-d/finalize.sh.
+    SELECTED_PROFILE=se4p1
+    selected_pin_sha256=b2449448f61f639c47cc784f2181991df378db4318b85187b4598884267358f6 # P8-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-12-se4-p8 (pinned_ge_series_digest).
+    selected_residual_digest=5fe63b6fa993703739548695fc0f146adc00226f0cf9cbabe0142bc3f1f0ce03 # P8-FINALIZE:series-digest
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" \
+        && "$PIN_BUILD_NAME" == proton-ge-11-12-rtsp-se4-p8 \
+        && "$PIN_KIND" == release-tag \
+        && "$PIN_SOURCE_REF" == refs/tags/GE-Proton11-12 \
+        && "$PIN_SOURCE_COMMIT" == f85547f0ea51ac356ab42b4de57b927b0044cc85 \
+        && "$PIN_SOURCE_TREE" == b8286f4c76ec63a6b2096ab111d04d410bba19de \
+        && "$PIN_WINE_COMMIT" == fda79a585939fb7512dc220a11249f9ffe825fcf \
+        && "$PIN_WINE_STAGING_COMMIT" == 6cc805ea57132eeaf44764e9213823c9b8d0d300 \
+        && "$PIN_FFMPEG_COMMIT" == 9047fa1b084f76b1b4d065af2d743df1b40dfb56 \
+        && "$PIN_PATCH_DRIVER_BLOB" == f0d6510f75de69d17a6fb6278fe308541a4e1ef6 \
+        && ( "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified ) \
+        && "$PIN_WITHOUT_NVIDIA_LIBS" == 0 && "$PIN_WITHOUT_VKLAYERS" == 0 \
+        && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 \
+        && -z "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]] \
+      || fail "$PIN_ID immutable GE-Proton11-12 pin, dxvk-legacy launcher policy or upstream-dav1d policy changed"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    [[ "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" == 64e51d21420282a3b25379544a689338ff01ae6435cccd867f258469d0929430 \
+        && "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-}" == 5b1dc4579a040602110d0ffffbc104ea40d9c5da ]] \
+      || fail "SE4-P8 requires its exact HLS init-config companion (E6)"
+    [[ "${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" == b170e0eea6e4b364fc5b4616f22e1a2b464662c19ef71f89b0592c806f1250db \
+        && "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-}" == ff99262dec1124c133f1a832b04845e7bf06c020 ]] \
+      || fail "SE4-P8 requires its exact HTTP chunked-end module"
+    [[ "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" == 755d0909e3b1c1873086dfc16b3bb865850c7591453579bac1580be67519e374 \
+        && "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-}" == fcf554c93afb1e3f13173909d74273cfee58ee19 \
+        && "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}" == 6da863e55ba90e9e5dc816a796594f1d8cea6c28 \
+        && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" == bd0333dcc2207809189d535729c74f6a3a4f33ba ]] \
+      || fail "SE4-P8 requires its exact crypto/MPEGVIDEO/AAC Makefile.in build modules for GE-Proton11-12"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    [[ "${PIN_GE_SKIP_PATCHES:-}" == patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch:fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d,patches/protonfixes/0003-gamefix-kingdoms-of-amalur-re-reckoning-d3dcompiler.patch:30f6b9b5bd427eadeb114a748fa4ed6666d11f26e26447f6492daa31d0e17311 ]] \
+      || fail "SE4-P8 must skip exactly GE's rtworkq post-series hotfix and protonfixes 0003"
+    # Dual DXVK: the exact legacy identity (upstream DXVK 2cae043b and its nested pins, from
+    # DESIGN section 1), plus the carried build module and launcher patch bound by digest.
+    [[ "$PIN_DXVK_LEGACY_COMMIT" == 2cae043bdf767c8a7a2e0ee8d41537acfe773e8e \
+        && "$PIN_DXVK_LEGACY_TREE" == 5a331b92340591a2d18c53230970be75b0d396aa \
+        && "$PIN_DXVK_LEGACY_VERSION_TAG" == v2.7.1-668-g2cae043bdf767c8 \
+        && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
+      || fail "SE4-P8 requires its exact legacy DXVK commit, tree, version tag and nested pins"
+    pinned_ge_dxvk_legacy_makefile_patch >/dev/null
+    # Carried launcher patches (policy table): the 0003 file is required only when the pin selects it.
+    case "$PIN_PROTON_LAUNCHER_POLICY" in
+      dxvk-legacy) expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch" ;;
+      dxvk-legacy-verified) expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch"$'\n'"$ROOT_DIR/patches/proton/0003-launcher-verify-dxvk-legacy-set.patch" ;;
+    esac
+    [[ "$PROTON_LAUNCHER_PATCHES" == "$expected_launcher_patches" ]] \
+      || fail "SE4-P8 requires the carried launcher patches of its policy"
+    while IFS= read -r launcher_patch_file; do
+      [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+        || fail "SE4-P8 launcher patch is absent or unsafe: ${launcher_patch_file##*/}"
+    done <<<"$PROTON_LAUNCHER_PATCHES"
+    ;;
+  ge-proton11-12-se4-p9)
+    # SE4-P9 (2026-11-21): SE4-P8 (pin, FFmpeg modules, dual DXVK, launcher patches 0002 + 0003) with PIN_ID and PIN_BUILD_NAME
+    # changed, plus the FFmpeg thread wake-fd companion (PIN_FFMPEG_WAKE_FD_*, applied last) that the WineDMO patch 0064 links to.
+    # The Wine series is SE4-P7's 36 patches plus the P9 additions (digest below). The three digest-derived lines are
+    # rewritten by work/se4p9-dev-20261120/d9-scaffold/finalize.sh.
+    SELECTED_PROFILE=se4p1
+    selected_pin_sha256=9c86ca12f116bb3f11f70a723b94fa079793026ce107128be2a3de6df5992c10 # P9-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-12-se4-p9 (pinned_ge_series_digest).
+    selected_residual_digest=7c6492e2bc9713b11a287ea2c6a06343cf72d107bfe2b95d3be388cd711f5c95 # P9-FINALIZE:series-digest
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" \
+        && "$PIN_BUILD_NAME" == proton-ge-11-12-rtsp-se4-p9 \
+        && "$PIN_KIND" == release-tag \
+        && "$PIN_SOURCE_REF" == refs/tags/GE-Proton11-12 \
+        && "$PIN_SOURCE_COMMIT" == f85547f0ea51ac356ab42b4de57b927b0044cc85 \
+        && "$PIN_SOURCE_TREE" == b8286f4c76ec63a6b2096ab111d04d410bba19de \
+        && "$PIN_WINE_COMMIT" == fda79a585939fb7512dc220a11249f9ffe825fcf \
+        && "$PIN_WINE_STAGING_COMMIT" == 6cc805ea57132eeaf44764e9213823c9b8d0d300 \
+        && "$PIN_FFMPEG_COMMIT" == 9047fa1b084f76b1b4d065af2d743df1b40dfb56 \
+        && "$PIN_PATCH_DRIVER_BLOB" == f0d6510f75de69d17a6fb6278fe308541a4e1ef6 \
+        && "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
+        && "$PIN_WITHOUT_NVIDIA_LIBS" == 0 && "$PIN_WITHOUT_VKLAYERS" == 0 \
+        && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 \
+        && -z "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]] \
+      || fail "$PIN_ID immutable GE-Proton11-12 pin, dxvk-legacy launcher policy or upstream-dav1d policy changed"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    # SE4-P9's FFmpeg companion: the thread wake-fd patch, applied after the HLS init-config companion. Its pin keys are
+    # required. WineDMO patch 0064 links avformat_set_thread_wake_fd, so 0064 and this companion must enter the same full build
+    # (finalize.sh pins the companion with every series; the companion alone only adds an exported symbol).
+    pinned_ge_wake_fd_patch >/dev/null
+    [[ "$(pinned_ge_wake_fd_blob_entries | wc -l)" -ge 2 \
+        && -n "$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" && -n "$(pinned_ge_wake_fd_blob libavformat/hls.c)" ]] \
+      || fail "SE4-P9 requires the FFmpeg wake-fd companion's postimage blobs"
+    [[ "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" == 64e51d21420282a3b25379544a689338ff01ae6435cccd867f258469d0929430 \
+        && "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-}" == 5b1dc4579a040602110d0ffffbc104ea40d9c5da ]] \
+      || fail "SE4-P9 requires its exact HLS init-config companion (E6)"
+    [[ "${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" == b170e0eea6e4b364fc5b4616f22e1a2b464662c19ef71f89b0592c806f1250db \
+        && "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-}" == ff99262dec1124c133f1a832b04845e7bf06c020 ]] \
+      || fail "SE4-P9 requires its exact HTTP chunked-end module"
+    [[ "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" == 755d0909e3b1c1873086dfc16b3bb865850c7591453579bac1580be67519e374 \
+        && "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-}" == fcf554c93afb1e3f13173909d74273cfee58ee19 \
+        && "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}" == 6da863e55ba90e9e5dc816a796594f1d8cea6c28 \
+        && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" == bd0333dcc2207809189d535729c74f6a3a4f33ba ]] \
+      || fail "SE4-P9 requires its exact crypto/MPEGVIDEO/AAC Makefile.in build modules for GE-Proton11-12"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    [[ "${PIN_GE_SKIP_PATCHES:-}" == patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch:fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d,patches/protonfixes/0003-gamefix-kingdoms-of-amalur-re-reckoning-d3dcompiler.patch:30f6b9b5bd427eadeb114a748fa4ed6666d11f26e26447f6492daa31d0e17311 ]] \
+      || fail "SE4-P9 must skip exactly GE's rtworkq post-series hotfix and protonfixes 0003"
+    # Dual DXVK: the exact legacy identity (upstream DXVK 2cae043b and its nested pins, from
+    # DESIGN section 1), plus the carried build module and launcher patch bound by digest.
+    [[ "$PIN_DXVK_LEGACY_COMMIT" == 2cae043bdf767c8a7a2e0ee8d41537acfe773e8e \
+        && "$PIN_DXVK_LEGACY_TREE" == 5a331b92340591a2d18c53230970be75b0d396aa \
+        && "$PIN_DXVK_LEGACY_VERSION_TAG" == v2.7.1-668-g2cae043bdf767c8 \
+        && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
+      || fail "SE4-P9 requires its exact legacy DXVK commit, tree, version tag and nested pins"
+    pinned_ge_dxvk_legacy_makefile_patch >/dev/null
+    # Carried launcher patches (policy table): SE4-P9 keeps SE4-P8's chain, 0002 then 0003, unchanged.
+    expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch"$'\n'"$ROOT_DIR/patches/proton/0003-launcher-verify-dxvk-legacy-set.patch"
+    [[ "$PROTON_LAUNCHER_PATCHES" == "$expected_launcher_patches" ]] \
+      || fail "SE4-P9 requires the carried launcher patches of its policy"
+    while IFS= read -r launcher_patch_file; do
+      [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+        || fail "SE4-P9 launcher patch is absent or unsafe: ${launcher_patch_file##*/}"
+    done <<<"$PROTON_LAUNCHER_PATCHES"
+    ;;
+  ge-proton11-12-se4-p10)
+    # SE4-P10 (2026-11-23): a copy of the arm above with the P10 identity. SE4-P8 (pin, FFmpeg modules, dual DXVK, launcher patches
+    # 0002 + 0003) with PIN_ID and PIN_BUILD_NAME
+    # changed, plus the FFmpeg thread wake-fd companion (PIN_FFMPEG_WAKE_FD_*, applied last) that the WineDMO patch 0064 links to.
+    # The Wine series is SE4-P7's 36 patches plus the P10 additions (digest below). The three digest-derived lines are
+    # rewritten by work/se4p9-dev-20261120/d10-scaffold/finalize.sh.
+    SELECTED_PROFILE=se4p1
+    selected_pin_sha256=6a7b50129c6e00e154076e368f8e0e95fd9fe898b6153cd8a053b8524d25266b # P10-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-12-se4-p10 (pinned_ge_series_digest).
+    selected_residual_digest=30b1b561bded7192a22e7b25f5af6c83b7364bde4fed7062be0ed24a0cd8f08e # P10-FINALIZE:series-digest
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" \
+        && "$PIN_BUILD_NAME" == proton-ge-11-12-rtsp-se4-p10 \
+        && "$PIN_KIND" == release-tag \
+        && "$PIN_SOURCE_REF" == refs/tags/GE-Proton11-12 \
+        && "$PIN_SOURCE_COMMIT" == f85547f0ea51ac356ab42b4de57b927b0044cc85 \
+        && "$PIN_SOURCE_TREE" == b8286f4c76ec63a6b2096ab111d04d410bba19de \
+        && "$PIN_WINE_COMMIT" == fda79a585939fb7512dc220a11249f9ffe825fcf \
+        && "$PIN_WINE_STAGING_COMMIT" == 6cc805ea57132eeaf44764e9213823c9b8d0d300 \
+        && "$PIN_FFMPEG_COMMIT" == 9047fa1b084f76b1b4d065af2d743df1b40dfb56 \
+        && "$PIN_PATCH_DRIVER_BLOB" == f0d6510f75de69d17a6fb6278fe308541a4e1ef6 \
+        && "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
+        && "$PIN_WITHOUT_NVIDIA_LIBS" == 0 && "$PIN_WITHOUT_VKLAYERS" == 0 \
+        && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 \
+        && -z "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]] \
+      || fail "$PIN_ID immutable GE-Proton11-12 pin, dxvk-legacy launcher policy or upstream-dav1d policy changed"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    # SE4-P10's FFmpeg companion: the thread wake-fd patch, applied after the HLS init-config companion. Its pin keys are
+    # required. WineDMO patch 0064 links avformat_set_thread_wake_fd, so 0064 and this companion must enter the same full build
+    # (finalize.sh pins the companion with every series; the companion alone only adds an exported symbol).
+    pinned_ge_wake_fd_patch >/dev/null
+    [[ "$(pinned_ge_wake_fd_blob_entries | wc -l)" -ge 2 \
+        && -n "$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" && -n "$(pinned_ge_wake_fd_blob libavformat/hls.c)" ]] \
+      || fail "SE4-P10 requires the FFmpeg wake-fd companion's postimage blobs"
+    [[ "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" == 64e51d21420282a3b25379544a689338ff01ae6435cccd867f258469d0929430 \
+        && "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-}" == 5b1dc4579a040602110d0ffffbc104ea40d9c5da ]] \
+      || fail "SE4-P10 requires its exact HLS init-config companion (E6)"
+    [[ "${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" == b170e0eea6e4b364fc5b4616f22e1a2b464662c19ef71f89b0592c806f1250db \
+        && "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-}" == ff99262dec1124c133f1a832b04845e7bf06c020 ]] \
+      || fail "SE4-P10 requires its exact HTTP chunked-end module"
+    [[ "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" == 755d0909e3b1c1873086dfc16b3bb865850c7591453579bac1580be67519e374 \
+        && "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-}" == fcf554c93afb1e3f13173909d74273cfee58ee19 \
+        && "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}" == 6da863e55ba90e9e5dc816a796594f1d8cea6c28 \
+        && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" == bd0333dcc2207809189d535729c74f6a3a4f33ba ]] \
+      || fail "SE4-P10 requires its exact crypto/MPEGVIDEO/AAC Makefile.in build modules for GE-Proton11-12"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    [[ "${PIN_GE_SKIP_PATCHES:-}" == patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch:fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d,patches/protonfixes/0003-gamefix-kingdoms-of-amalur-re-reckoning-d3dcompiler.patch:30f6b9b5bd427eadeb114a748fa4ed6666d11f26e26447f6492daa31d0e17311 ]] \
+      || fail "SE4-P10 must skip exactly GE's rtworkq post-series hotfix and protonfixes 0003"
+    # Dual DXVK: the exact legacy identity (upstream DXVK 2cae043b and its nested pins, from
+    # DESIGN section 1), plus the carried build module and launcher patch bound by digest.
+    [[ "$PIN_DXVK_LEGACY_COMMIT" == 2cae043bdf767c8a7a2e0ee8d41537acfe773e8e \
+        && "$PIN_DXVK_LEGACY_TREE" == 5a331b92340591a2d18c53230970be75b0d396aa \
+        && "$PIN_DXVK_LEGACY_VERSION_TAG" == v2.7.1-668-g2cae043bdf767c8 \
+        && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
+      || fail "SE4-P10 requires its exact legacy DXVK commit, tree, version tag and nested pins"
+    pinned_ge_dxvk_legacy_makefile_patch >/dev/null
+    # Carried launcher patches (policy table): SE4-P10 keeps SE4-P8's chain, 0002 then 0003, unchanged.
+    expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch"$'\n'"$ROOT_DIR/patches/proton/0003-launcher-verify-dxvk-legacy-set.patch"
+    [[ "$PROTON_LAUNCHER_PATCHES" == "$expected_launcher_patches" ]] \
+      || fail "SE4-P10 requires the carried launcher patches of its policy"
+    while IFS= read -r launcher_patch_file; do
+      [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+        || fail "SE4-P10 launcher patch is absent or unsafe: ${launcher_patch_file##*/}"
+    done <<<"$PROTON_LAUNCHER_PATCHES"
+    ;;
+  ge-proton11-12-se4-p12)
+    # SE4-P12 (2026-11-23): a copy of the arm above with the P12 identity. SE4-P8 (pin, FFmpeg modules, dual DXVK, launcher patches
+    # 0002 + 0003) with PIN_ID and PIN_BUILD_NAME
+    # changed, plus the FFmpeg thread wake-fd companion (PIN_FFMPEG_WAKE_FD_*, applied last) that the WineDMO patch 0064 links to.
+    # The Wine series is SE4-P7's 36 patches plus the P12 additions (digest below). The three digest-derived lines are
+    # rewritten by work/se4p9-dev-20261120/d12-scaffold/finalize.sh.
+    SELECTED_PROFILE=se4p1
+    selected_pin_sha256=e4fd80ea051cbbe7005cc858355cd392b7b0b4059daa6fc7f244ed5272bd22e4 # P12-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-12-se4-p12 (pinned_ge_series_digest).
+    selected_residual_digest=83d9a153608ba19e11c70e6be107bee6d068eea3000fdf1c7bdf076339ccfef5 # P12-FINALIZE:series-digest
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" \
+        && "$PIN_BUILD_NAME" == proton-ge-11-12-rtsp-se4-p12 \
+        && "$PIN_KIND" == release-tag \
+        && "$PIN_SOURCE_REF" == refs/tags/GE-Proton11-12 \
+        && "$PIN_SOURCE_COMMIT" == f85547f0ea51ac356ab42b4de57b927b0044cc85 \
+        && "$PIN_SOURCE_TREE" == b8286f4c76ec63a6b2096ab111d04d410bba19de \
+        && "$PIN_WINE_COMMIT" == fda79a585939fb7512dc220a11249f9ffe825fcf \
+        && "$PIN_WINE_STAGING_COMMIT" == 6cc805ea57132eeaf44764e9213823c9b8d0d300 \
+        && "$PIN_FFMPEG_COMMIT" == 9047fa1b084f76b1b4d065af2d743df1b40dfb56 \
+        && "$PIN_PATCH_DRIVER_BLOB" == f0d6510f75de69d17a6fb6278fe308541a4e1ef6 \
+        && "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
+        && "$PIN_WITHOUT_NVIDIA_LIBS" == 0 && "$PIN_WITHOUT_VKLAYERS" == 0 \
+        && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 \
+        && -z "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]] \
+      || fail "$PIN_ID immutable GE-Proton11-12 pin, dxvk-legacy launcher policy or upstream-dav1d policy changed"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    # SE4-P12's FFmpeg companion: the thread wake-fd patch, applied after the HLS init-config companion. Its pin keys are
+    # required. WineDMO patch 0064 links avformat_set_thread_wake_fd, so 0064 and this companion must enter the same full build
+    # (finalize.sh pins the companion with every series; the companion alone only adds an exported symbol).
+    pinned_ge_wake_fd_patch >/dev/null
+    [[ "$(pinned_ge_wake_fd_blob_entries | wc -l)" -ge 2 \
+        && -n "$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" && -n "$(pinned_ge_wake_fd_blob libavformat/hls.c)" ]] \
+      || fail "SE4-P12 requires the FFmpeg wake-fd companion's postimage blobs"
+    [[ "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" == 64e51d21420282a3b25379544a689338ff01ae6435cccd867f258469d0929430 \
+        && "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-}" == 5b1dc4579a040602110d0ffffbc104ea40d9c5da ]] \
+      || fail "SE4-P12 requires its exact HLS init-config companion (E6)"
+    [[ "${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" == b170e0eea6e4b364fc5b4616f22e1a2b464662c19ef71f89b0592c806f1250db \
+        && "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-}" == ff99262dec1124c133f1a832b04845e7bf06c020 ]] \
+      || fail "SE4-P12 requires its exact HTTP chunked-end module"
+    [[ "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" == 755d0909e3b1c1873086dfc16b3bb865850c7591453579bac1580be67519e374 \
+        && "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-}" == fcf554c93afb1e3f13173909d74273cfee58ee19 \
+        && "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}" == 6da863e55ba90e9e5dc816a796594f1d8cea6c28 \
+        && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" == bd0333dcc2207809189d535729c74f6a3a4f33ba ]] \
+      || fail "SE4-P12 requires its exact crypto/MPEGVIDEO/AAC Makefile.in build modules for GE-Proton11-12"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    [[ "${PIN_GE_SKIP_PATCHES:-}" == patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch:fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d,patches/protonfixes/0003-gamefix-kingdoms-of-amalur-re-reckoning-d3dcompiler.patch:30f6b9b5bd427eadeb114a748fa4ed6666d11f26e26447f6492daa31d0e17311 ]] \
+      || fail "SE4-P12 must skip exactly GE's rtworkq post-series hotfix and protonfixes 0003"
+    # Dual DXVK: the exact legacy identity (upstream DXVK 2cae043b and its nested pins, from
+    # DESIGN section 1), plus the carried build module and launcher patch bound by digest.
+    [[ "$PIN_DXVK_LEGACY_COMMIT" == 2cae043bdf767c8a7a2e0ee8d41537acfe773e8e \
+        && "$PIN_DXVK_LEGACY_TREE" == 5a331b92340591a2d18c53230970be75b0d396aa \
+        && "$PIN_DXVK_LEGACY_VERSION_TAG" == v2.7.1-668-g2cae043bdf767c8 \
+        && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
+      || fail "SE4-P12 requires its exact legacy DXVK commit, tree, version tag and nested pins"
+    pinned_ge_dxvk_legacy_makefile_patch >/dev/null
+    # Carried launcher patches (policy table): SE4-P12 keeps SE4-P8's chain, 0002 then 0003, unchanged.
+    expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection.patch"$'\n'"$ROOT_DIR/patches/proton/0003-launcher-verify-dxvk-legacy-set.patch"
+    [[ "$PROTON_LAUNCHER_PATCHES" == "$expected_launcher_patches" ]] \
+      || fail "SE4-P12 requires the carried launcher patches of its policy"
+    while IFS= read -r launcher_patch_file; do
+      [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+        || fail "SE4-P12 launcher patch is absent or unsafe: ${launcher_patch_file##*/}"
+    done <<<"$PROTON_LAUNCHER_PATCHES"
+    ;;
+  ge-proton11-14-se4-p13)
+    # SE4-P13 (2026-11-24): a copy of the arm above with the P13 identity. SE4-P8 (pin, FFmpeg modules, dual DXVK, launcher patches
+    # 0002 + 0003) with PIN_ID and PIN_BUILD_NAME
+    # changed, plus the FFmpeg thread wake-fd companion (PIN_FFMPEG_WAKE_FD_*, applied last) that the WineDMO patch 0064 links to.
+    # SE4-P13 (G1, 2026-11-24) moves the base to GE-Proton11-14: GE ref/commit/tree, Wine, driver blob, the three FFmpeg Makefile.in
+    # module blobs, launcher policy dxvk-legacy-verified-ge14 (0002 with its context refreshed, D5), the rtworkq skip only (D6), and
+    # GE-Proton11-14's layout keys (D7: no protonfixes application point; D8: the piper-phonemize package).
+    # The Wine series is the GE-Proton11-14 port of SE4-P12's series (G2; digest below). The three digest-derived lines are
+    # rewritten by work/se4p9-dev-20261120/d13-scaffold/finalize.sh.
+    SELECTED_PROFILE=se4p1
+    selected_pin_sha256=25bbcd751ba7840fc847a7678c4b84d141d99dbb8a02629ff903b7bec0a00507 # P13-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-14-se4-p13 (pinned_ge_series_digest).
+    selected_residual_digest=f69f3056bd509cf75267ae04972bc5fae261581642eefa510ab0295d8cefe835 # P13-FINALIZE:series-digest
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" \
+        && "$PIN_BUILD_NAME" == proton-ge-11-14-rtsp-se4-p13 \
+        && "$PIN_KIND" == release-tag \
+        && "$PIN_SOURCE_REF" == refs/tags/GE-Proton11-14 \
+        && "$PIN_SOURCE_COMMIT" == 777d72b4ae50b3121ac46df2a7605bb2d6156840 \
+        && "$PIN_SOURCE_TREE" == 7bf0d1e05a883b14fde39ae708b9adf77f15a9d1 \
+        && "$PIN_WINE_COMMIT" == a47c73f52fd7b2efafc1c560710f3a5099ae51e0 \
+        && "$PIN_WINE_STAGING_COMMIT" == 6cc805ea57132eeaf44764e9213823c9b8d0d300 \
+        && "$PIN_FFMPEG_COMMIT" == 9047fa1b084f76b1b4d065af2d743df1b40dfb56 \
+        && "$PIN_PATCH_DRIVER_BLOB" == cd777e2241b7d4330dbd63317bd3e5d61b448083 \
+        && "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 \
+        && "$PIN_WITHOUT_NVIDIA_LIBS" == 0 && "$PIN_WITHOUT_VKLAYERS" == 0 \
+        && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 \
+        && -z "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]] \
+      || fail "$PIN_ID immutable GE-Proton11-14 pin, dxvk-legacy launcher policy or upstream-dav1d policy changed"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    # SE4-P13's FFmpeg companion: the thread wake-fd patch, applied after the HLS init-config companion. Its pin keys are
+    # required. WineDMO patch 0064 links avformat_set_thread_wake_fd, so 0064 and this companion must enter the same full build
+    # (finalize.sh pins the companion with every series; the companion alone only adds an exported symbol).
+    pinned_ge_wake_fd_patch >/dev/null
+    [[ "$(pinned_ge_wake_fd_blob_entries | wc -l)" -ge 2 \
+        && -n "$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" && -n "$(pinned_ge_wake_fd_blob libavformat/hls.c)" ]] \
+      || fail "SE4-P13 requires the FFmpeg wake-fd companion's postimage blobs"
+    # SE4-P13 freeze (Q2, option 1): the read-only FFmpeg exports companion, applied after the wake-fd one. WineDMO 0112c reads its
+    # two options, so a series with 0112c requires it (finalize.sh pins it with the series) and both enter the same full build.
+    if grep -Eq '(^|/)0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end\.patch$' "$PATCH_SERIES"; then
+      [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]] || fail "SE4-P13 with 0112c requires the FFmpeg exports companion"
+    fi
+    if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+      pinned_ge_ffmpeg_exports_patch >/dev/null
+      [[ -n "$(pinned_ge_ffmpeg_exports_blob libavformat/http.c)" && -n "$(pinned_ge_ffmpeg_exports_blob libavformat/hls.c)" ]] \
+        || fail "SE4-P13's FFmpeg exports companion must bind libavformat/http.c and libavformat/hls.c"
+    fi
+    # Commit 2: WineDMO 0113 sets the companion's close_delimited_eof (F2(a)), so a series with 0113 requires a pinned companion
+    # that adds it (0113 alone would silently keep the replay loop).
+    if grep -Eq '(^|/)0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close\.patch$' "$PATCH_SERIES"; then
+      [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]] && pinned_ge_ffmpeg_exports_option_names | grep -qx close_delimited_eof \
+        || fail "SE4-P13 with 0113 requires an FFmpeg exports companion that adds close_delimited_eof"
+    fi
+    [[ "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" == 64e51d21420282a3b25379544a689338ff01ae6435cccd867f258469d0929430 \
+        && "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-}" == 5b1dc4579a040602110d0ffffbc104ea40d9c5da ]] \
+      || fail "SE4-P13 requires its exact HLS init-config companion (E6)"
+    [[ "${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" == b170e0eea6e4b364fc5b4616f22e1a2b464662c19ef71f89b0592c806f1250db \
+        && "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-}" == ff99262dec1124c133f1a832b04845e7bf06c020 ]] \
+      || fail "SE4-P13 requires its exact HTTP chunked-end module"
+    [[ "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" == 755d0909e3b1c1873086dfc16b3bb865850c7591453579bac1580be67519e374 \
+        && "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-}" == 56cbc8e210f0b0ba7dcec54c50e7c8fe787ef78f \
+        && "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}" == 497859c0f882f32294e4072bbb7825f436785497 \
+        && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" == 97fa374acf25d67c0c7482afe7d4b8b494b5c8c3 ]] \
+      || fail "SE4-P13 requires its exact crypto/MPEGVIDEO/AAC Makefile.in build modules for GE-Proton11-14"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    [[ "${PIN_GE_SKIP_PATCHES:-}" == patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch:fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d ]] \
+      || fail "SE4-P13 must skip exactly GE's rtworkq post-series hotfix (GE-Proton11-14 has no protonfixes patches)"
+    [[ "${PIN_GE_PROTONFIXES_PATCH_POINT:-}" == absent && "${PIN_PIPER_BUILD_LAYOUT:-}" == phonemize-package ]] \
+      || fail "SE4-P13 requires GE-Proton11-14's layout keys (no protonfixes application point, the piper-phonemize package)"
+    [[ "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256:-}" == ab3c54fed711273b227423a6ba9d712a7b56031838dbb5f4c8760b5ef1ec3e92 ]] \
+      || fail "SE4-P13 requires GE-Proton11-14's pinned final Wine diff-check (the post-hook d3dx hotfix's whitespace line)"
+    # Dual DXVK: the exact legacy identity (upstream DXVK 2cae043b and its nested pins, from
+    # DESIGN section 1), plus the carried build module and launcher patch bound by digest.
+    [[ "$PIN_DXVK_LEGACY_COMMIT" == 2cae043bdf767c8a7a2e0ee8d41537acfe773e8e \
+        && "$PIN_DXVK_LEGACY_TREE" == 5a331b92340591a2d18c53230970be75b0d396aa \
+        && "$PIN_DXVK_LEGACY_VERSION_TAG" == v2.7.1-668-g2cae043bdf767c8 \
+        && "$PIN_DXVK_LEGACY_NESTED" == subprojects/dxbc-spirv:0d4923a5efa45c18288819eb1094d7222b102bed:e6f20842fd84cedeb86ca99d4619ddc76f11c77c,subprojects/dxbc-spirv/submodules/spirv_headers:c8ad050fcb29e42a2f57d9f59e97488f465c436d:7577966d18e3d5203339a5daa9146f10fe46e785,subprojects/libdisplay-info:275e6459c7ab1ddd4b125f28d0440716e4888078:af4bbd04360eda1a4634a5aaf5d0408eb71925a1,include/vulkan:8864cdc896bbc2a9b6eb36b3218fc9ef57908d77:25b446994cd7956846e2d07e9958724d78c7ae3d,include/spirv:04f10f650d514df88b76d25e83db360142c7b174:2883db5426133e951df98616f78904371e854339,include/native/directx:9df86f2341616ef1888ae59919feaa6d4fad693d:66fcb250507a2c45bd9a22f44795d0e4c7b613f5 ]] \
+      || fail "SE4-P13 requires its exact legacy DXVK commit, tree, version tag and nested pins"
+    pinned_ge_dxvk_legacy_makefile_patch >/dev/null
+    # D11 (G1): libdisplay-info's legacy pin 275e6459 (branch windows) is not an ancestor of GE-Proton11-14's e3183192 (branch
+    # dxvk), so the materialized dxvk store must still hold it. With a prepared source, check every legacy store explicitly.
+    if [[ -n "${PREPARED_SOURCE:-}" ]]; then
+      pinned_ge_dxvk_legacy_verify_stores "$PREPARED_SOURCE" \
+        || fail "SE4-P13's materialized dxvk store lacks a legacy pin (D11: libdisplay-info 275e6459 is not reachable from GE-Proton11-14's dxvk)"
+    fi
+    # Carried launcher patches (policy table): SE4-P13 carries SE4-P8's chain with 0002's context refreshed for GE-Proton11-14 (D5), then 0003.
+    expected_launcher_patches="$ROOT_DIR/patches/proton/0002-launcher-add-dxvk-legacy-selection-ge14.patch"$'\n'"$ROOT_DIR/patches/proton/0003-launcher-verify-dxvk-legacy-set.patch"
+    [[ "$PROTON_LAUNCHER_PATCHES" == "$expected_launcher_patches" ]] \
+      || fail "SE4-P13 requires the carried launcher patches of its policy"
+    while IFS= read -r launcher_patch_file; do
+      [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+        || fail "SE4-P13 launcher patch is absent or unsafe: ${launcher_patch_file##*/}"
+    done <<<"$PROTON_LAUNCHER_PATCHES"
     ;;
   *)
     fail "verify-preparation does not recognize selected pin $PIN_ID"
@@ -1270,6 +1643,7 @@ for record in \
     'ffmpeg_crypto_build_audit_sha256\t%s' \
     'rtsp_hook_order\tafter-ge-video-rework-before-autoreconf' \
     'final_diff_check_baseline_match\tpassed' \
+    'final_diff_check_baseline_match\tpinned-final' \
     'final_winegstreamer_external_references\t0'; do
   rg -Fq "$record" "$ROOT_DIR/scripts/build-pinned-ge.sh" \
     || fail "build invocation omits scheduler record: $record"
@@ -1554,15 +1928,17 @@ manifest_build_contrib_entry_count="$(
     == "$manifest_build_contrib_entry_count" ]] \
   || fail \
     "parsed build-contrib entry count differs from the selected pin manifest"
-if [[ -n "$PROTON_LAUNCHER_PATCH" ]]; then
-[[ -f "$PROTON_LAUNCHER_PATCH" && ! -L "$PROTON_LAUNCHER_PATCH" ]] \
-  || fail "separate Proton launcher patch is absent or unsafe"
+if [[ -n "$PROTON_LAUNCHER_PATCHES" ]]; then
+while IFS= read -r launcher_patch_file; do
+  [[ -f "$launcher_patch_file" && ! -L "$launcher_patch_file" ]] \
+    || fail "separate Proton launcher patch is absent or unsafe"
+done <<<"$PROTON_LAUNCHER_PATCHES"
 if [[ -e "$prepared_source/.git" \
     && -f "$prepared_state/prepared-source.tsv" ]]; then
-  git -C "$prepared_source" apply --check --reverse -- "$PROTON_LAUNCHER_PATCH"
+  pinned_ge_require_launcher_patches_reversible "$prepared_source"
   [[ "$(pinned_ge_state_value \
       "$prepared_state/prepared-source.tsv" proton_launcher_patch_sha256)" \
-      == "$(pinned_ge_sha256 "$PROTON_LAUNCHER_PATCH")" ]] \
+      == "$(pinned_ge_launcher_patch_sha256)" ]] \
     || fail "prepared launcher-patch digest differs from project patch"
 fi
 elif [[ -e "$prepared_source/.git" && -f "$prepared_state/prepared-source.tsv" ]]; then
@@ -1574,6 +1950,10 @@ elif [[ -e "$prepared_source/.git" && -f "$prepared_state/prepared-source.tsv" ]
 fi
 if [[ "$PIN_PROTON_LAUNCHER_POLICY" == upstream ]]; then
   printf '%s Wine media patches; upstream Proton launcher (no XRizer compatibility flag). PACKAGE_RELEASE=0.\n' "${#series_paths[@]}"
+elif [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 ]]; then
+  printf '%s Wine media patches; dual DXVK (legacy %s beside the primary DXVK) with the dxvk-legacy Proton launcher patch (context refreshed for GE-Proton11-14) and its complete-set verification patch. PACKAGE_RELEASE=0.\n' "${#series_paths[@]}" "${PIN_DXVK_LEGACY_COMMIT:0:8}"
+elif [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified ]]; then
+  printf '%s Wine media patches; dual DXVK (legacy %s beside the primary DXVK) with the dxvk-legacy Proton launcher patch and its complete-set verification patch. PACKAGE_RELEASE=0.\n' "${#series_paths[@]}" "${PIN_DXVK_LEGACY_COMMIT:0:8}"
 elif [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy ]]; then
   printf '%s Wine media patches; dual DXVK (legacy %s beside the primary DXVK) with the separate dxvk-legacy Proton launcher patch. PACKAGE_RELEASE=0.\n' "${#series_paths[@]}" "${PIN_DXVK_LEGACY_COMMIT:0:8}"
 elif [[ "$SELECTED_PROFILE" == a320 || "$SELECTED_PROFILE" == a321 || "$SELECTED_PROFILE" == a322 || "$SELECTED_PROFILE" == a323 ]]; then

@@ -1,0 +1,71 @@
+Subject: [SE4-P13] mf: start a stopped session on a stopped presentation clock
+
+When the source of a media engine is replaced while the session has a Start or
+a seek in flight, the new source sometimes never started: no sample reached the
+sinks and nothing was ever reported for its Start (about 3 % of the rounds of
+a stress test that replaces the source at random points of a Start or a seek).
+
+SetSource() shuts the old source down while the session is still carrying out
+the old source's command. The session notices the shutdown,
+session_handle_source_shutdown() drops the presentation, sets the session to
+the stopped state and completes the command with MF_E_INVALIDREQUEST (for a
+Start). It does not stop the presentation clock. A seek of a running
+presentation restarts the sources and keeps the clock running, and a Start can
+have started it before it is cancelled, so the clock runs although the session
+is stopped. The sinks of the next presentation attach to that clock instead of
+a stopped one: session_set_presentation_clock() expects a stopped clock to
+deliver an initial Stop to a fresh sink, but the stream sinks report
+MEStreamSinkStarted, and the Start of the new source waits for a preroll that
+never completes.
+
+A Start of a stopped session now stops the presentation clock first if it is
+running or paused, before the sinks of the presentation are attached to it, and
+forgets that the clock was started. A stopped session has a stopped clock in
+every path that does not go through a shutdown (a stop and the end of a
+presentation stop it), so this changes nothing for them. A Start that resumes a
+paused session is not affected: the session is not stopped, and it resumes on
+its paused clock. session_start() already stops the clock for an immediate
+replacement of a started or paused presentation, which does not go through the
+stopped state.
+
+---
+diff --git a/dlls/mf/session.c b/dlls/mf/session.c
+--- a/dlls/mf/session.c
++++ b/dlls/mf/session.c
+@@ -1230,6 +1230,25 @@ static void session_select_topo_streams(struct media_session *session)
+     }
+ }
+ 
++/* A source shutdown that cancels a Start or a seek sets the session to the stopped state with the presentation clock as it was:
++ * running after a seek (it restarts the sources and keeps the clock running) or after a Start that had started the clock. The
++ * sinks of the next presentation then attach to a clock that is running instead of one that is stopped: they report
++ * MEStreamSinkStarted where the session waits for MEStreamSinkPrerolled (see session_set_presentation_clock()), and the Start
++ * never completes. A stopped session has a stopped clock; called before the sinks of the presentation to start are attached
++ * to it. */
++static void session_stop_stale_clock(struct media_session *session)
++{
++    MFCLOCK_STATE clock_state;
++
++    if (SUCCEEDED(IMFPresentationClock_GetState(session->clock, 0, &clock_state))
++            && (clock_state == MFCLOCK_STATE_RUNNING || clock_state == MFCLOCK_STATE_PAUSED))
++    {
++        if (FAILED(IMFPresentationClock_Stop(session->clock)))
++            WARN("Failed to stop the stale presentation clock.\n");
++        session->clock_started = FALSE;
++    }
++}
++
+ static void session_start(struct media_session *session, const GUID *time_format, const PROPVARIANT *start_position)
+ {
+     struct media_source *source;
+@@ -1321,6 +1340,10 @@ static void session_start(struct media_session *session, const GUID *time_format
+                 break;
+             }
+ 
++            /* A paused session resumes on its paused clock (the case above falls through to here). */
++            if (session->state == SESSION_STATE_STOPPED)
++                session_stop_stale_clock(session);
++
+             session->command_state = COMMAND_STATE_STARTING_SOURCES;
+ 
+             session->presentation.time_format = *time_format;

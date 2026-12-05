@@ -444,6 +444,42 @@ HOST_BASH="$(realpath -e -- "$(command -v bash)")"
 pinned_ge_require_resume_invocation \
   "$REPO" "$BUILD" "$STATE" "$CACHE" \
   "$STATE/build-invocation.tsv" "$STATE/prepared-source.tsv" 2 2 1 2
+# SE4-P13 (TOOLFIX-3559): opt-in, run by tests/tooling/test_ge14_layout.py (FinalDiffCheckValue). verify-preparation runs this script for
+# every pin, also in the gates' P12 mirror, whose pinned-ge-common.sh predates the P13 option, so these cases stay out of that run.
+if [[ "${RESUME_BUILD_P13_FINAL_DIFF:-0}" == 1 ]]; then
+  # SE4-P13 (TOOLFIX-3559): the expected final_diff_check_baseline_match follows the pin, as the writers do (build-pinned-ge.sh,
+  # prepare-pinned-ge-source.sh): `pinned-final` with PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256 (SE4-P13's real value), `passed` without it.
+  P13_FINAL_DIFF="$(sed -n 's/^PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256=//p' "$ROOT_DIR/config/ge-proton11-14-se4-p13.env" 2>/dev/null)"
+  [[ "$P13_FINAL_DIFF" =~ ^[0-9a-f]{64}$ ]] || P13_FINAL_DIFF="$(printf '7%.0s' {1..64})"
+  cp -- "$STATE/build-invocation.tsv" "$STATE/build-invocation.good.tsv"
+  sed 's/^final_diff_check_baseline_match\tpassed$/final_diff_check_baseline_match\tpinned-final/' \
+    "$STATE/build-invocation.good.tsv" >"$STATE/build-invocation.pinned-final.tsv"
+  grep -q $'^final_diff_check_baseline_match\tpinned-final$' "$STATE/build-invocation.pinned-final.tsv" \
+    || fail "fixture: no pinned-final invocation"
+  PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256="$P13_FINAL_DIFF"
+  cp -- "$STATE/build-invocation.pinned-final.tsv" "$STATE/build-invocation.tsv"
+  pinned_ge_require_resume_invocation \
+    "$REPO" "$BUILD" "$STATE" "$CACHE" \
+    "$STATE/build-invocation.tsv" "$STATE/prepared-source.tsv" 2 2 1 2 \
+    || fail "with the final Wine diff-check key, a pinned-final resume invocation was refused"
+  cp -- "$STATE/build-invocation.good.tsv" "$STATE/build-invocation.tsv"
+  if pinned_ge_require_resume_invocation \
+      "$REPO" "$BUILD" "$STATE" "$CACHE" \
+      "$STATE/build-invocation.tsv" "$STATE/prepared-source.tsv" 2 2 1 2 \
+      >/dev/null 2>&1; then
+    fail "with the final Wine diff-check key, a 'passed' resume invocation was accepted"
+  fi
+  unset PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256
+  cp -- "$STATE/build-invocation.pinned-final.tsv" "$STATE/build-invocation.tsv"
+  if pinned_ge_require_resume_invocation \
+      "$REPO" "$BUILD" "$STATE" "$CACHE" \
+      "$STATE/build-invocation.tsv" "$STATE/prepared-source.tsv" 2 2 1 2 \
+      >/dev/null 2>&1; then
+    fail "without the final Wine diff-check key, a pinned-final resume invocation was accepted"
+  fi
+  mv -- "$STATE/build-invocation.good.tsv" "$STATE/build-invocation.tsv"
+  rm -f -- "$STATE/build-invocation.pinned-final.tsv"
+fi
 PIN_SCHEMA_VERSION=5
 if pinned_ge_require_resume_invocation \
     "$REPO" "$BUILD" "$STATE" "$CACHE" \

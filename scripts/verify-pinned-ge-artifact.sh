@@ -91,7 +91,7 @@ SHA256="$BUILD_DIR/SHA256SUMS"
 INVOCATION="$STATE_DIR/build-invocation.tsv"
 CONFIGURE_STATE="$STATE_DIR/configure-state.tsv"
 # Selected by the pin's launcher policy; empty for the unmodified upstream launcher.
-PROTON_LAUNCHER_PATCH="$(pinned_ge_launcher_patch_file)"
+PROTON_LAUNCHER_PATCHES="$(pinned_ge_launcher_patch_files)"
 
 for path in "$TOOL_DIR" "$ARCHIVE" "$SHA512" "$SHA256" "$INVOCATION" \
     "$CONFIGURE_STATE"; do
@@ -436,8 +436,9 @@ if walk_errors or filesystem_violations:
     raise SystemExit("artifact filesystem safety checks failed")
 
 LLVM_MINGW_PREFIX = b"/home/runner/work/llvm-mingw/"
-# Byte-identical Superpower.dll from pinned xalia-0.5.0-net48-mono.zip
-# (ZIP SHA-256 cf32efdacfa1593f73cf9fecc38918353bc5cb99bc7271f555748e0b7f6e9799).
+# Byte-identical Superpower.dll from the pinned Xalia zip: first xalia-0.5.0-net48-mono.zip (ZIP SHA-256
+# cf32efdacfa1593f73cf9fecc38918353bc5cb99bc7271f555748e0b7f6e9799); GE-Proton11-12's xalia-0.5.0.1 (2e41ab60...) and
+# GE-Proton11-14's xalia-0.5.1 (2d682be3...) carry the same Superpower.dll (SHA-256 below).
 # This is public upstream build metadata, not the local builder's home. Bind
 # all three: installed location, complete DLL identity, and complete PDB path.
 XALIA_SUPERPOWER_FILE = "files/share/xalia/Superpower.dll"
@@ -592,6 +593,20 @@ case "$PIN_PROTON_LAUNCHER_POLICY" in
       'g_proton.arch_pe_dir(dxvk_dir, False) + f + ".dll"'
     )
     ;;
+  dxvk-legacy-verified|dxvk-legacy-verified-ge14)
+    # (SE4-P13: -ge14 is the same chain with 0002's context refreshed, so the same tokens)
+    # 0003 reworks 0002's variant selection, so only the stable selection surface is listed here
+    # (the env/token names, the one log line, and 0003's complete-set marker); the artifact
+    # launcher is also compared byte for byte with the prepared (0002 + 0003) launcher below.
+    launcher_policy_tokens=(
+      'DXVK_LEGACY_DEFAULT_APPIDS = ("438100",)'
+      '"PROTON_DXVK_LEGACY" in self.env'
+      '"nodxvklegacy" in self.compat_config'
+      'self.check_environment("PROTON_DXVK_LEGACY", "dxvklegacy")'
+      'dxvk_variant_msg = "DXVK variant: "'
+      'legacy-incomplete'
+    )
+    ;;
   *)
     launcher_policy_tokens=(
       'self.env.get("PROTON_XR_MODE", "auto").strip().lower()'
@@ -606,7 +621,8 @@ for launcher_policy in "${launcher_policy_tokens[@]}"; do
   rg -Fq "$launcher_policy" "$TOOL_DIR/proton" \
     || pinned_ge_fail "artifact launcher omits the $PIN_PROTON_LAUNCHER_POLICY policy: $launcher_policy"
 done
-if [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy ]]; then
+if [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
+    || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 ]]; then
   # The artifact launcher is the prepared (patched) source launcher, byte for byte.
   [[ "$(pinned_ge_git -C "$SOURCE_DIR" hash-object -- "$TOOL_DIR/proton")" \
       == "$(pinned_ge_git -C "$SOURCE_DIR" hash-object -- "$SOURCE_DIR/proton")" ]] \
@@ -716,6 +732,12 @@ fi
 if [[ -n "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" ]]; then
   provenance_lines+=("FFmpeg HLS-init-config companion SHA-256: $PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256")
 fi
+if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+  provenance_lines+=("FFmpeg wake-fd companion SHA-256: $PIN_FFMPEG_WAKE_FD_PATCH_SHA256")
+fi
+if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+  provenance_lines+=("FFmpeg exports companion SHA-256: $PIN_FFMPEG_EXPORTS_PATCH_SHA256")
+fi
 if pinned_ge_dxvk_legacy_enabled; then
   provenance_lines+=(
     "DXVK legacy commit: $PIN_DXVK_LEGACY_COMMIT"
@@ -743,6 +765,43 @@ for provenance_line in "${provenance_lines[@]}"; do
     || pinned_ge_fail "artifact provenance omits: $provenance_line"
 done
 
+# Commit 3: the AVOption names read from the pinned exports companion's own text (no list, no count). Each AV_OPT_TYPE_ token it
+# adds must resolve to one quoted name, else it is refused by its field; every added { "name", counts too, whatever its type is
+# spelled as. Not seen, and not refused: an added entry with neither (for example one written wholly as a macro call), and an
+# option the companion no longer adds.
+exports_companion_option_names() {
+  local companion
+  companion="$(pinned_ge_ffmpeg_exports_patch)" || return 1
+  python3 -I - "$companion" <<'PY'
+import re
+import sys
+
+names = []
+for hunk in re.split(r'(?m)^(?:@@|diff --git) .*$', open(sys.argv[1], encoding='utf-8').read())[1:]:
+    text, added = '', []
+    for line in hunk.splitlines():
+        if line[:1] in ('+', ' ') and not line.startswith('+++ '):
+            text += line[1:] + '\n'
+            added += [line[0] == '+'] * len(line)
+    start = 0
+    for option in re.finditer(r'\bAV_OPT_TYPE_\w+', text):
+        entry = text[start:option.start()]
+        found = list(re.finditer(r'\{\s*"([^"\\]+)"\s*,', entry))
+        here = start + found[-1].start(1) if found else option.start()
+        start = option.end()
+        if not added[option.start()] and not added[here]:
+            continue
+        if len(found) != 1:
+            field = re.findall(r'OFFSET\s*\(\s*(\w+)', entry)
+            sys.exit('ERROR: the exports companion adds an option whose name cannot be read: field %s' % (field[-1] if field else 'unknown'))
+        names.append(found[0][1])
+    names += [m[1] for m in re.finditer(r'\{\s*"([^"\\]+)"\s*,', text) if added[m.start(1)]]
+if not names:
+    sys.exit('ERROR: the exports companion adds no option')
+print('\n'.join(sorted(set(names))))
+PY
+}
+
 for arch in i386-linux-gnu x86_64-linux-gnu; do
   for library in libavcodec libavformat libavutil; do
     mapfile -t matches < <(
@@ -752,6 +811,38 @@ for arch in i386-linux-gnu x86_64-linux-gnu; do
     [[ "${#matches[@]}" -gt 0 ]] \
       || pinned_ge_fail "artifact is missing $library for $arch"
   done
+  # SE4-P9: WineDMO links the wake-fd companion's exported symbol, so the packaged libavformat of BOTH arches must
+  # carry it (a stale FFmpeg object tree would leave winedmo.so with an undefined symbol).
+  if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+    wake_fd_libs=0
+    while IFS= read -r wake_fd_lib; do
+      rg -aqF 'avformat_set_thread_wake_fd' "$wake_fd_lib" \
+        || pinned_ge_fail "packaged libavformat lacks avformat_set_thread_wake_fd ($arch): ${wake_fd_lib##*/}"
+      wake_fd_libs=$((wake_fd_libs + 1))
+    done < <(find "$TOOL_DIR/files/lib/$arch" -maxdepth 1 -type f -name 'libavformat.so*' -print | LC_ALL=C sort)
+    [[ "$wake_fd_libs" -ge 1 ]] \
+      || pinned_ge_fail "no regular libavformat file to check for the wake-fd symbol ($arch)"
+  fi
+  # SE4-P13 freeze (Q2): WineDMO 0112c reads the exports companion's two options by name, so the packaged libavformat of BOTH
+  # arches must carry them (neither name occurs in libavformat without the companion). Commit 3: every name
+  # exports_companion_option_names reads (0113 sets close_delimited_eof only when the library has it, so a stale library would
+  # drop F2(a) silently).
+  if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+    exports_names="$(exports_companion_option_names)" \
+      || pinned_ge_fail "cannot read the full option set of the pinned exports companion"
+    mapfile -t exports_options <<<"$exports_names"
+    [[ "${#exports_options[@]}" -ge 2 ]] || pinned_ge_fail "the pinned exports companion adds fewer than its two read options"
+    exports_libs=0
+    while IFS= read -r exports_lib; do
+      for exports_option in "${exports_options[@]}"; do
+        rg -aqF "$exports_option" "$exports_lib" \
+          || pinned_ge_fail "packaged libavformat lacks the exports companion's option $exports_option ($arch): ${exports_lib##*/}"
+      done
+      exports_libs=$((exports_libs + 1))
+    done < <(find "$TOOL_DIR/files/lib/$arch" -maxdepth 1 -type f -name 'libavformat.so*' -print | LC_ALL=C sort)
+    [[ "$exports_libs" -ge 1 ]] \
+      || pinned_ge_fail "no regular libavformat file to check for the exports options ($arch)"
+  fi
 done
 
 gstreamer_payload="$({

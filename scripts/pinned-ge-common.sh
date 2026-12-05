@@ -44,8 +44,31 @@ pinned_ge_launcher_patch_record() {
     upstream) printf 'none\n' ;;
     scoped-xrizer) printf 'patches/proton/0001-launcher-add-scoped-xrizer-mode.patch\n' ;;
     dxvk-legacy) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection.patch\n' ;;
+    # SE4-P8: two carried launcher patches, applied in this order (comma-separated record).
+    dxvk-legacy-verified) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection.patch,patches/proton/0003-launcher-verify-dxvk-legacy-set.patch\n' ;;
+    # SE4-P13 (D5): the same chain on GE-Proton11-14's launcher. 0002's context is refreshed for GE's d8vk lines; its added and
+    # removed lines are unchanged, and 0003 is the same file.
+    dxvk-legacy-verified-ge14) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection-ge14.patch,patches/proton/0003-launcher-verify-dxvk-legacy-set.patch\n' ;;
     *) pinned_ge_fail "unsupported Proton launcher policy" || return 1 ;;
   esac
+}
+
+# True for the policies that ship the dual-DXVK payload (the PIN_DXVK_LEGACY_* keys).
+pinned_ge_policy_has_dxvk_legacy() {
+  [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
+      || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 ]]
+}
+
+# Absolute paths of every carried launcher patch, in apply order, one per line; empty for upstream.
+pinned_ge_launcher_patch_files() {
+  local record entry
+  record="$(pinned_ge_launcher_patch_record)" || return 1
+  [[ "$record" == none ]] && return 0
+  local -a entries
+  IFS=, read -r -a entries <<<"$record"
+  for entry in "${entries[@]}"; do
+    printf '%s\n' "$PINNED_GE_ROOT/$entry"
+  done
 }
 
 # Absolute path of the selected policy's launcher patch; empty for upstream.
@@ -54,6 +77,9 @@ pinned_ge_launcher_patch_file() {
   record="$(pinned_ge_launcher_patch_record)" || return 1
   if [[ "$record" == none ]]; then
     printf '\n'
+  elif [[ "$record" == *,* ]]; then
+    # A chained policy has no single patch file: callers must use _files.
+    pinned_ge_fail "launcher policy $PIN_PROTON_LAUNCHER_POLICY carries several patches; use pinned_ge_launcher_patch_files" || return 1
   else
     printf '%s\n' "$PINNED_GE_ROOT/$record"
   fi
@@ -65,9 +91,58 @@ pinned_ge_launcher_patch_sha256() {
   if [[ "$record" == none ]]; then
     # Digest of the empty patch set, not the digest of the launcher itself.
     printf '' | sha256sum | cut -d ' ' -f 1
+  elif [[ "$record" == *,* ]]; then
+    # Chain: digest of the per-patch sha256 lines, in apply order.
+    local entry
+    local -a entries
+    IFS=, read -r -a entries <<<"$record"
+    for entry in "${entries[@]}"; do
+      pinned_ge_sha256 "$PINNED_GE_ROOT/$entry" || return 1
+    done | sha256sum | cut -d ' ' -f 1
   else
     pinned_ge_sha256 "$PINNED_GE_ROOT/$record"
   fi
+}
+
+# Apply every carried launcher patch to SOURCE's proton, in order (check, then apply).
+pinned_ge_apply_launcher_patches() {
+  local source="$1" patch
+  while IFS= read -r patch; do
+    [[ -n "$patch" ]] || continue
+    [[ -f "$patch" && ! -L "$patch" ]] || pinned_ge_fail "Proton launcher patch is absent or unsafe" || return 1
+    pinned_ge_git -C "$source" apply --check -- "$patch" || return 1
+    pinned_ge_git -C "$source" apply -- "$patch" || return 1
+  done < <(pinned_ge_launcher_patch_files)
+}
+
+# Prove the prepared launcher is GE's launcher plus exactly the carried patches: single-patch
+# policies keep the plain reverse check; a chain is peeled last-to-first on a scratch copy of
+# proton, and the result must equal GE's blob.
+pinned_ge_require_launcher_patches_reversible() {
+  local source="$1" patch scratch rc=0
+  local -a patches=()
+  while IFS= read -r patch; do [[ -n "$patch" ]] && patches+=("$patch"); done < <(pinned_ge_launcher_patch_files)
+  [[ "${#patches[@]}" -gt 0 ]] || return 0
+  for patch in "${patches[@]}"; do
+    [[ -f "$patch" && ! -L "$patch" ]] || pinned_ge_fail "Proton launcher patch is absent or unsafe" || return 1
+  done
+  if [[ "${#patches[@]}" == 1 ]]; then
+    pinned_ge_git -C "$source" apply --check --reverse -- "${patches[0]}"
+    return
+  fi
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/launcher-chain.XXXXXX")" || return 1
+  # errexit is ignored inside a subshell on the left of ||, so every step guards itself.
+  (
+    git -C "$scratch" init -q || exit 1
+    cp -- "$source/proton" "$scratch/proton" || exit 1
+    for ((i = ${#patches[@]} - 1; i >= 0; i--)); do
+      git -C "$scratch" apply --reverse -- "${patches[i]}" || exit 1
+    done
+    [[ "$(git -C "$scratch" hash-object --no-filters -- proton)" \
+        == "$(pinned_ge_git -C "$source" rev-parse "$PIN_SOURCE_COMMIT:proton")" ]] || exit 1
+  ) || rc=1
+  rm -rf -- "$scratch"
+  [[ "$rc" == 0 ]] || pinned_ge_fail "carried launcher patches do not reverse to GE's launcher" || return 1
 }
 
 pinned_ge_require_upstream_launcher() {
@@ -139,7 +214,11 @@ pinned_ge_load_config() {
     PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256 PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB
     PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256 PIN_FFMPEG_HLS_EARLY_SEEK_HLS_BLOB
     PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256 PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB
-    PIN_GE_SKIP_PATCHES)
+    PIN_FFMPEG_WAKE_FD_PATCH_SHA256 PIN_FFMPEG_WAKE_FD_BLOBS
+    PIN_FFMPEG_EXPORTS_PATCH_SHA256 PIN_FFMPEG_EXPORTS_BLOBS
+    PIN_GE_SKIP_PATCHES
+    PIN_GE_PROTONFIXES_PATCH_POINT PIN_PIPER_BUILD_LAYOUT
+    PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256)
   local -A seen=() allowed=()
 
   # The loader may be called repeatedly in one shell, and callers may export
@@ -180,7 +259,7 @@ pinned_ge_load_config() {
   # select the unmodified upstream launcher without changing old identities.
   PIN_PROTON_LAUNCHER_POLICY="${PIN_PROTON_LAUNCHER_POLICY:-scoped-xrizer}"
   case "$PIN_PROTON_LAUNCHER_POLICY" in
-    scoped-xrizer|upstream|dxvk-legacy) ;;
+    scoped-xrizer|upstream|dxvk-legacy|dxvk-legacy-verified|dxvk-legacy-verified-ge14) ;;
     *) pinned_ge_fail "unsupported Proton launcher policy" || return 1 ;;
   esac
 
@@ -372,10 +451,10 @@ pinned_ge_load_config() {
   for name in "${dxvk_legacy_keys[@]}"; do
     [[ -z "${!name:-}" ]] || legacy_key_count=$((legacy_key_count + 1))
   done
-  if [[ "$legacy_key_count" != 0 || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy ]]; then
-    [[ "$legacy_key_count" == "${#dxvk_legacy_keys[@]}" \
-        && "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy \
-        && "$PIN_SCHEMA_VERSION" == 5 \
+  if [[ "$legacy_key_count" != 0 ]] || pinned_ge_policy_has_dxvk_legacy; then
+    [[ "$legacy_key_count" == "${#dxvk_legacy_keys[@]}" ]] \
+      && pinned_ge_policy_has_dxvk_legacy \
+      && [[ "$PIN_SCHEMA_VERSION" == 5 \
         && -n "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" ]] \
       || pinned_ge_fail "dual DXVK requires launcher policy dxvk-legacy, schema 5, the AAC build module and every PIN_DXVK_LEGACY_* key" || return 1
     [[ "$PIN_DXVK_LEGACY_COMMIT" =~ ^[0-9a-f]{40}$ \
@@ -449,8 +528,57 @@ pinned_ge_load_config() {
         && "${PIN_FFMPEG_HLS_EARLY_SEEK_HLS_BLOB:-}" =~ ^[0-9a-f]{40}$ ]] \
       || pinned_ge_fail "HLS init-config companion requires both patch/postimage digests and the HLS early-seek companion in schema 5" || return 1
   fi
+  if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}${PIN_FFMPEG_WAKE_FD_BLOBS:-}" ]]; then
+    # The thread wake-fd companion applies last (the SE4-P13 read-only exports companion, when pinned, follows it): its rtsp.c
+    # preimage is the secure-RTSP postimage and its hls.c
+    # preimage is the HLS init-config postimage, so those companions are required too.
+    [[ "$PIN_SCHEMA_VERSION" == 5 \
+        && "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" =~ ^[0-9a-f]{64}$ \
+        && -n "${PIN_FFMPEG_RTSPS_PATCH_SHA256:-}" \
+        && -n "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" ]] \
+      || pinned_ge_fail "FFmpeg wake-fd companion requires its patch digest, the secure-RTSP and the HLS init-config companions in schema 5" || return 1
+    pinned_ge_wake_fd_blob_entries >/dev/null || return 1
+  fi
+  if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}${PIN_FFMPEG_EXPORTS_BLOBS:-}" ]]; then
+    # SE4-P13 freeze (Q2): the read-only exports companion applies after the wake-fd one (its hls.c preimage is the wake-fd
+    # postimage), so that companion is required too.
+    [[ "$PIN_SCHEMA_VERSION" == 5 \
+        && "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" =~ ^[0-9a-f]{64}$ \
+        && -n "${PIN_FFMPEG_EXPORTS_BLOBS:-}" \
+        && -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]] \
+      || pinned_ge_fail "FFmpeg exports companion requires its patch digest, its postimage blobs and the wake-fd companion in schema 5" || return 1
+    pinned_ge_ffmpeg_exports_blob_entries >/dev/null || return 1
+  fi
   if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
     pinned_ge_ge_skip_patch_entries >/dev/null || return 1
+  fi
+  # SE4-P13 (D7): GE-Proton11-14's driver has no protonfixes application. Unset = exactly one (every earlier pin);
+  # absent = none, which leaves the GE patch-overlap hook (keyed on that application) nowhere to run.
+  if [[ -n "${PIN_GE_PROTONFIXES_PATCH_POINT+present}" ]]; then
+    [[ "$PIN_GE_PROTONFIXES_PATCH_POINT" == absent && "$PINNED_GE_HAS_PATCH_OVERLAP" == 0 ]] \
+      || pinned_ge_fail "PIN_GE_PROTONFIXES_PATCH_POINT must be absent, without a GE patch-overlap manifest" || return 1
+  fi
+  # SE4-P13 (D8): GE-Proton11-14 builds piper-phonemize as its own package (build-pinned-ge.sh stages its inputs offline).
+  if [[ -n "${PIN_PIPER_BUILD_LAYOUT+present}" ]]; then
+    [[ "$PIN_PIPER_BUILD_LAYOUT" == phonemize-package ]] \
+      || pinned_ge_fail "PIN_PIPER_BUILD_LAYOUT must be phonemize-package when set" || return 1
+  fi
+  # SE4-P13 (GE-Proton11-14): the sha256 of the exact final Wine diff-check output that GE's own post-hook patches leave.
+  # Unset (every earlier pin): the final output must equal the hook baseline.
+  if [[ -n "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256+present}" ]]; then
+    [[ "$PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+      || pinned_ge_fail "PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256 must be a lowercase SHA-256" || return 1
+  fi
+}
+
+# SE4-P13 (GE-Proton11-14): the state value final_diff_check_baseline_match. Without PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256 (every
+# earlier pin) it is `passed`: the final Wine diff-check equals the hook baseline. With it, `pinned-final`: the final output is
+# the pinned one, checked and recorded by prepare-pinned-ge-source.sh.
+pinned_ge_final_diff_check_match_value() {
+  if [[ -n "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256:-}" ]]; then
+    printf 'pinned-final\n'
+  else
+    printf 'passed\n'
   fi
 }
 
@@ -631,6 +759,110 @@ pinned_ge_hls_init_config_patch() {
   printf '%s\n' "$patch"
 }
 
+# The FFmpeg thread wake-fd companion (SE4-P9, E6/0064): applied after every other companion except the read-only exports one
+# (SE4-P13 freeze, Q2), which, when pinned, follows it.
+pinned_ge_wake_fd_patch() {
+  local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch"
+  [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
+      && "$(pinned_ge_sha256 "$patch")" == "$PIN_FFMPEG_WAKE_FD_PATCH_SHA256" ]] \
+    || pinned_ge_fail "FFmpeg wake-fd companion differs from the selected pin" || return 1
+  printf '%s\n' "$patch"
+}
+
+# PIN_FFMPEG_WAKE_FD_BLOBS=<libavformat/path>:<git blob>[,...]: the post-image blob of every file the companion touches,
+# in sorted path order. Prints "path<TAB>blob" per entry (and nothing when the pin has no companion). It must name
+# libavformat/rtsp.c and libavformat/hls.c, whose final blobs supersede the secure-RTSP and HLS init-config ones.
+pinned_ge_wake_fd_blob_entries() {
+  [[ -n "${PIN_FFMPEG_WAKE_FD_BLOBS:-}" ]] || return 0
+  local LC_ALL=C
+  local value="$PIN_FFMPEG_WAKE_FD_BLOBS" entry path previous="" seen_rtsp=0 seen_hls=0
+  local -a entries
+  [[ "$value" != ,* && "$value" != *, && "$value" != *,,* ]] \
+    || pinned_ge_fail "PIN_FFMPEG_WAKE_FD_BLOBS has an empty entry" || return 1
+  IFS=, read -r -a entries <<<"$value"
+  for entry in "${entries[@]}"; do
+    [[ "$entry" =~ ^(libavformat/[A-Za-z0-9_.-]+):([0-9a-f]{40})$ ]] \
+      || pinned_ge_fail "PIN_FFMPEG_WAKE_FD_BLOBS entry is not <libavformat/file>:<git blob>: $entry" || return 1
+    path="${BASH_REMATCH[1]}"
+    [[ -z "$previous" || "$previous" < "$path" ]] \
+      || pinned_ge_fail "PIN_FFMPEG_WAKE_FD_BLOBS is not in strictly ascending path order at: $path" || return 1
+    previous="$path"
+    [[ "$path" != libavformat/rtsp.c ]] || seen_rtsp=1
+    [[ "$path" != libavformat/hls.c ]] || seen_hls=1
+    printf '%s\t%s\n' "$path" "${BASH_REMATCH[2]}"
+  done
+  [[ "$seen_rtsp" == 1 && "$seen_hls" == 1 ]] \
+    || pinned_ge_fail "PIN_FFMPEG_WAKE_FD_BLOBS must include libavformat/rtsp.c and libavformat/hls.c" || return 1
+}
+
+# Final blob of one libavformat file after the wake-fd companion; prints nothing when the pin has no such entry.
+pinned_ge_wake_fd_blob() {
+  local want="$1" path blob
+  while IFS=$'\t' read -r path blob; do
+    [[ "$path" != "$want" ]] || { printf '%s\n' "$blob"; return 0; }
+  done < <(pinned_ge_wake_fd_blob_entries)
+  return 0
+}
+
+# The FFmpeg read-only exports companion (SE4-P13 freeze, Q2; WineDMO 0112c reads its two options): applied after the wake-fd one.
+pinned_ge_ffmpeg_exports_patch() {
+  local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-export-http-resource-size-and-hls-playlist-end.patch"
+  [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" \
+      && "$(pinned_ge_sha256 "$patch")" == "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" ]] \
+    || pinned_ge_fail "FFmpeg exports companion differs from the selected pin" || return 1
+  printf '%s\n' "$patch"
+}
+
+# PIN_FFMPEG_EXPORTS_BLOBS=<libavformat/path>:<git blob>[,...]: as PIN_FFMPEG_WAKE_FD_BLOBS, the post-image blob of every file the
+# exports companion touches, in sorted path order; applied last, these are the files' final blobs.
+pinned_ge_ffmpeg_exports_blob_entries() {
+  [[ -n "${PIN_FFMPEG_EXPORTS_BLOBS:-}" ]] || return 0
+  local LC_ALL=C
+  local value="$PIN_FFMPEG_EXPORTS_BLOBS" entry path previous=""
+  local -a entries
+  [[ "$value" != ,* && "$value" != *, && "$value" != *,,* ]] \
+    || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS has an empty entry" || return 1
+  IFS=, read -r -a entries <<<"$value"
+  for entry in "${entries[@]}"; do
+    [[ "$entry" =~ ^(libavformat/[A-Za-z0-9_.-]+):([0-9a-f]{40})$ ]] \
+      || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS entry is not <libavformat/file>:<git blob>: $entry" || return 1
+    path="${BASH_REMATCH[1]}"
+    [[ -z "$previous" || "$previous" < "$path" ]] \
+      || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS is not in strictly ascending path order at: $path" || return 1
+    previous="$path"
+    printf '%s\t%s\n' "$path" "${BASH_REMATCH[2]}"
+  done
+}
+
+# Final blob of one libavformat file after the exports companion; prints nothing when it does not touch the file.
+pinned_ge_ffmpeg_exports_blob() {
+  local want="$1" path blob
+  while IFS=$'\t' read -r path blob; do
+    [[ "$path" != "$want" ]] || { printf '%s\n' "$blob"; return 0; }
+  done < <(pinned_ge_ffmpeg_exports_blob_entries)
+  return 0
+}
+
+# SE4-P13 commit 2: the AVOption names the pinned exports companion adds, which WineDMO reads (0112c: all_playlists_finished,
+# resource_size) or sets (0113: close_delimited_eof, only when the linked libavformat has it). Looked up in the pinned file,
+# in one spelling. verify-preparation.sh uses it (a series with 0113 requires close_delimited_eof); since commit 3 the
+# packaged-library check in verify-pinned-ge-artifact.sh does not, it reads the companion itself.
+pinned_ge_ffmpeg_exports_option_names() {
+  local patch name
+  patch="$(pinned_ge_ffmpeg_exports_patch)" || return 1
+  for name in all_playlists_finished resource_size close_delimited_eof; do
+    grep -Eq '^\+ *\{ *"'"$name"'",' "$patch" && printf '%s\n' "$name"
+  done
+  return 0
+}
+
+# The final blob of one libavformat file: the exports companion's when it touches the file, else DEFAULT (unchanged without it).
+pinned_ge_ffmpeg_final_blob() {
+  local blob
+  blob="$(pinned_ge_ffmpeg_exports_blob "$1")" || return 1
+  printf '%s\n' "${blob:-$2}"
+}
+
 # Named P19b companions, separate from the unchanged four security backports.
 # Empty output preserves historical prepared/build receipts byte-for-byte.
 pinned_ge_ffmpeg_playback_records() {
@@ -649,6 +881,14 @@ pinned_ge_ffmpeg_playback_records() {
   if [[ -n "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" ]]; then
     printf 'ffmpeg_hls_init_config_patch_sha256\t%s\nffmpeg_hls_init_config_hls_blob\t%s\n' \
       "$PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256" "$PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB"
+  fi
+  if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+    printf 'ffmpeg_wake_fd_patch_sha256\t%s\nffmpeg_wake_fd_blobs\t%s\n' \
+      "$PIN_FFMPEG_WAKE_FD_PATCH_SHA256" "$PIN_FFMPEG_WAKE_FD_BLOBS"
+  fi
+  if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+    printf 'ffmpeg_exports_patch_sha256\t%s\nffmpeg_exports_blobs\t%s\n' \
+      "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" "$PIN_FFMPEG_EXPORTS_BLOBS"
   fi
 }
 
@@ -1187,7 +1427,8 @@ pinned_ge_require_prepared_media_provenance() (
       && "$(pinned_ge_state_value "$state_file" ge_media_cleanup_audit_sha256)" \
         == "$cleanup_sha" \
       && "$(pinned_ge_state_value "$state_file" final_winegstreamer_external_references)" == 0 \
-      && "$(pinned_ge_state_value "$state_file" final_diff_check_baseline_match)" == passed ]] \
+      && "$(pinned_ge_state_value "$state_file" final_diff_check_baseline_match)" \
+        == "$(pinned_ge_final_diff_check_match_value)" ]] \
     || pinned_ge_fail "prepared-state media-cleanup provenance is inconsistent" || return 1
   pinned_ge_require_ge_skip_state "$state_file" \
     "$state_dir/protonprep-valve-staging.generated.sh" \
@@ -1245,12 +1486,26 @@ pinned_ge_require_prepared_media_provenance() (
   pinned_ge_git -C "$source/wine" diff --check >"$current_diff" 2>&1
   current_status=$?
   set -e
+  if [[ -z "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256:-}" ]]; then
   [[ "$current_status" == "$recorded_status" ]] \
     || pinned_ge_fail "current Wine diff-check status differs from the recorded GE baseline" \
     || return 1
   cmp -s -- "$baseline" "$current_diff" \
     || pinned_ge_fail "current Wine diff-check output differs from the recorded GE baseline" \
     || return 1
+  else
+    # SE4-P13: compare with the final output prepare recorded (its sha256 is the pin's), never with a recomputation
+    final_record="$state_dir/ge-final-wine-diff-check.txt"
+    [[ -f "$final_record" && ! -L "$final_record" \
+        && "$(pinned_ge_sha256 "$final_record")" == "$PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256" \
+        && "$(pinned_ge_state_value "$state_file" ge_final_wine_diff_check_sha256)" == "$PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256" \
+        && -n "$(pinned_ge_state_value "$state_file" ge_final_wine_diff_check_post_hook)" ]] \
+      || pinned_ge_fail "the recorded final Wine diff-check is absent or differs from the pin" || return 1
+    [[ "$current_status" == 2 ]] \
+      || pinned_ge_fail "current Wine diff-check status differs from the recorded final" || return 1
+    cmp -s -- "$final_record" "$current_diff" \
+      || pinned_ge_fail "current Wine diff-check output differs from the recorded final" || return 1
+  fi
 
   survivors="$({
     find "$source/wine/dlls/winegstreamer" -type f \
@@ -2010,7 +2265,7 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
   local records expected_patch_rows actual_patch_rows series_digest repo_state
   local expected_touched_paths expected_touched_rows actual_touched_rows
   local touched_paths magicyuv_blob tls_version_blob regenerated_audit
-  local fix_count touched_count
+  local fix_count touched_count final_rtsp_blob final_hls_blob
 
   source="$(realpath -e -- "$source")"
   state_dir="$(realpath -e -- "$state_dir")"
@@ -2038,9 +2293,13 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
     "$patch_root" "$series")" || return 1
   if [[ -n "${PIN_FFMPEG_RTSPS_PATCH_SHA256:-}" ]]; then
     pinned_ge_rtsps_transport_patch >/dev/null || return 1
+    # The wake-fd companion (SE4-P9) is applied after the secure-RTSP one and rewrites rtsp.c again.
+    final_rtsp_blob="$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" || return 1
+    final_rtsp_blob="${final_rtsp_blob:-$PIN_FFMPEG_RTSPS_RTSP_BLOB}"
+    final_rtsp_blob="$(pinned_ge_ffmpeg_final_blob libavformat/rtsp.c "$final_rtsp_blob")" || return 1
     expected_touched_paths="$(printf '%s\nlibavformat/rtsp.c\n' "$expected_touched_paths" | LC_ALL=C sort -u)"
     [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- libavformat/rtsp.c)" \
-        == "$PIN_FFMPEG_RTSPS_RTSP_BLOB" \
+        == "$final_rtsp_blob" \
         && "$(pinned_ge_state_value "$patch_audit" rtsps_patch_sha256)" == "$PIN_FFMPEG_RTSPS_PATCH_SHA256" \
         && "$(pinned_ge_state_value "$patch_audit" rtsps_rtsp_blob)" == "$PIN_FFMPEG_RTSPS_RTSP_BLOB" ]] \
       || pinned_ge_fail "secure RTSP companion postimage or audit differs from the pin" || return 1
@@ -2049,7 +2308,7 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
     pinned_ge_http_seek_patch >/dev/null || return 1
     expected_touched_paths="$(printf '%s\nlibavformat/http.c\n' "$expected_touched_paths" | LC_ALL=C sort -u)"
     [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- libavformat/http.c)" \
-        == "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-${PIN_FFMPEG_HTTP_FILESIZE_HTTP_BLOB:-$PIN_FFMPEG_HTTP_SEEK_HTTP_BLOB}}" \
+        == "$(pinned_ge_ffmpeg_final_blob libavformat/http.c "${PIN_FFMPEG_HTTP_CHUNKEND_HTTP_BLOB:-${PIN_FFMPEG_HTTP_FILESIZE_HTTP_BLOB:-$PIN_FFMPEG_HTTP_SEEK_HTTP_BLOB}}")" \
         && "$(pinned_ge_state_value "$patch_audit" http_seek_patch_sha256)" == "$PIN_FFMPEG_HTTP_SEEK_PATCH_SHA256" \
         && "$(pinned_ge_state_value "$patch_audit" http_seek_http_blob)" == "$PIN_FFMPEG_HTTP_SEEK_HTTP_BLOB" ]] \
       || pinned_ge_fail "HTTP seek companion postimage or audit differs from the pin" || return 1
@@ -2068,9 +2327,12 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
   fi
   if [[ -n "${PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256:-}" ]]; then
     pinned_ge_hls_early_seek_patch >/dev/null || return 1
+    final_hls_blob="$(pinned_ge_wake_fd_blob libavformat/hls.c)" || return 1
+    final_hls_blob="${final_hls_blob:-${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-$PIN_FFMPEG_HLS_EARLY_SEEK_HLS_BLOB}}"
+    final_hls_blob="$(pinned_ge_ffmpeg_final_blob libavformat/hls.c "$final_hls_blob")" || return 1
     expected_touched_paths="$(printf '%s\nlibavformat/hls.c\n' "$expected_touched_paths" | LC_ALL=C sort -u)"
     [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- libavformat/hls.c)" \
-        == "${PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB:-$PIN_FFMPEG_HLS_EARLY_SEEK_HLS_BLOB}" \
+        == "$final_hls_blob" \
         && "$(pinned_ge_state_value "$patch_audit" hls_early_seek_patch_sha256)" == "$PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256" \
         && "$(pinned_ge_state_value "$patch_audit" hls_early_seek_hls_blob)" == "$PIN_FFMPEG_HLS_EARLY_SEEK_HLS_BLOB" ]] \
       || pinned_ge_fail "HLS early-seek companion postimage or audit differs from the pin" || return 1
@@ -2080,6 +2342,31 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
     [[ "$(pinned_ge_state_value "$patch_audit" hls_init_config_patch_sha256)" == "$PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256" \
         && "$(pinned_ge_state_value "$patch_audit" hls_init_config_hls_blob)" == "$PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB" ]] \
       || pinned_ge_fail "HLS init-config companion audit differs from the pin" || return 1
+  fi
+  if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+    local wake_fd_path wake_fd_blob
+    pinned_ge_wake_fd_patch >/dev/null || return 1
+    [[ "$(pinned_ge_state_value "$patch_audit" wake_fd_patch_sha256)" == "$PIN_FFMPEG_WAKE_FD_PATCH_SHA256" \
+        && "$(pinned_ge_state_value "$patch_audit" wake_fd_blobs)" == "$PIN_FFMPEG_WAKE_FD_BLOBS" ]] \
+      || pinned_ge_fail "FFmpeg wake-fd companion audit differs from the pin" || return 1
+    while IFS=$'\t' read -r wake_fd_path wake_fd_blob; do
+      expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$wake_fd_path" | LC_ALL=C sort -u)"
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$wake_fd_path")" \
+          == "$(pinned_ge_ffmpeg_final_blob "$wake_fd_path" "$wake_fd_blob")" ]] \
+        || pinned_ge_fail "prepared FFmpeg $wake_fd_path differs from the wake-fd companion postimage" || return 1
+    done < <(pinned_ge_wake_fd_blob_entries)
+  fi
+  if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+    local exports_path exports_blob
+    pinned_ge_ffmpeg_exports_patch >/dev/null || return 1
+    [[ "$(pinned_ge_state_value "$patch_audit" exports_patch_sha256)" == "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" \
+        && "$(pinned_ge_state_value "$patch_audit" exports_blobs)" == "$PIN_FFMPEG_EXPORTS_BLOBS" ]] \
+      || pinned_ge_fail "FFmpeg exports companion audit differs from the pin" || return 1
+    while IFS=$'\t' read -r exports_path exports_blob; do
+      expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$exports_path" | LC_ALL=C sort -u)"
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$exports_path")" == "$exports_blob" ]] \
+        || pinned_ge_fail "prepared FFmpeg $exports_path differs from the exports companion postimage" || return 1
+    done < <(pinned_ge_ffmpeg_exports_blob_entries)
   fi
   touched_count="$(wc -l <<<"$expected_touched_paths")"
   series_digest="$(pinned_ge_series_digest "$patch_root" "$series")" || return 1
@@ -2108,6 +2395,8 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       -v http_filesize="${PIN_FFMPEG_HTTP_FILESIZE_PATCH_SHA256:-}" \
       -v http_chunkend="${PIN_FFMPEG_HTTP_CHUNKEND_PATCH_SHA256:-}" \
       -v hls_init_config="${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" \
+      -v wake_fd="${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
+      -v exports="${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" \
       -v hls_early_seek="${PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256:-}" '
     BEGIN {
       unique["ffmpeg_security_patch_audit_version"] = 1
@@ -2145,6 +2434,14 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       if (hls_init_config != "") {
         unique["hls_init_config_patch_sha256"] = 1
         unique["hls_init_config_hls_blob"] = 1
+      }
+      if (wake_fd != "") {
+        unique["wake_fd_patch_sha256"] = 1
+        unique["wake_fd_blobs"] = 1
+      }
+      if (exports != "") {
+        unique["exports_patch_sha256"] = 1
+        unique["exports_blobs"] = 1
       }
     }
     $1 == "patch" {
@@ -3272,7 +3569,7 @@ ge_media_cleanup_normalization_digest	$(pinned_ge_state_value "$prepared_state" 
 ge_media_cleanup_audit_sha256	$(pinned_ge_state_value "$prepared_state" ge_media_cleanup_audit_sha256)
 proton_launcher_patch_sha256	$(pinned_ge_state_value "$prepared_state" proton_launcher_patch_sha256)
 rtsp_hook_order	$(pinned_ge_state_value "$prepared_state" rtsp_hook_order)
-final_diff_check_baseline_match	passed
+final_diff_check_baseline_match	$(pinned_ge_final_diff_check_match_value)
 final_winegstreamer_external_references	0
 without_nvidia_libs	$PIN_WITHOUT_NVIDIA_LIBS
 without_vklayers	$PIN_WITHOUT_VKLAYERS

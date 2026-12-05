@@ -1,0 +1,54 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P8] launcher: use the legacy DXVK only when its whole DLL set is present
+
+The launcher chose the legacy DXVK as soon as lib/wine/dxvk-legacy existed.
+The DLL copies that follow remove each prefix file before copying its
+replacement, so a legacy set with one DLL missing removed the prefix DLL,
+then raised FileNotFoundError: the launch failed and the prefix was left
+without that DLL.
+
+The launcher now checks the complete legacy set, six DLLs for each of the two
+architectures, before any prefix file changes. An incomplete set is not used
+at all: the whole prefix set comes from the primary DXVK and the launch logs
+"DXVK variant: default (legacy-incomplete: <missing count>)". The precedence,
+the log format and the missing-directory message are unchanged.
+---
+diff --git a/proton b/proton
+index 1f19059..d807d74 100755
+--- a/proton
++++ b/proton
+@@ -222,9 +222,19 @@
+ # keeps the primary DXVK unless PROTON_DXVK_LEGACY or the dxvklegacy token asks.
+ DXVK_LEGACY_DEFAULT_APPIDS = ("438100",)  # VRChat
+ 
++DXVK_VARIANT_DLLS = ("d3d8", "d3d9", "d3d10core", "d3d11", "dxgi", "openvr_api_dxvk")
++DXVK_VARIANT_ARCHES = ("x86_64-windows", "i386-windows")
++
++def dxvk_legacy_missing_files(lib_dir):
++    """Count the DLLs of the legacy DXVK set that are not present, for both
++    architectures.  Nothing in the prefix may change before this is zero."""
++    return sum(1 for arch in DXVK_VARIANT_ARCHES for dll in DXVK_VARIANT_DLLS
++               if not os.path.isfile(lib_dir + "wine/dxvk-legacy/" + arch + "/" + dll + ".dll"))
++
+ def dxvk_variant_dir(lib_dir, want_legacy):
+     """Return (directory below lib_dir, legacy active) for the DXVK DLL set."""
+-    if want_legacy and file_exists(lib_dir + "wine/dxvk-legacy", follow_symlinks=True):
++    if want_legacy and file_exists(lib_dir + "wine/dxvk-legacy", follow_symlinks=True) and \
++            dxvk_legacy_missing_files(lib_dir) == 0:
+         return "wine/dxvk-legacy", True
+     return "wine/dxvk", False
+ 
+@@ -1331,7 +1341,12 @@
+             dxvk_variant_msg = "DXVK variant: " + ("legacy" if dxvk_legacy_active else "default") + \
+                     " (" + g_session.dxvk_legacy_reason
+             if "dxvklegacy" in g_session.compat_config and not dxvk_legacy_active:
+-                dxvk_variant_msg += "; wine/dxvk-legacy is missing, using the primary DXVK"
++                if file_exists(g_proton.lib_dir + "wine/dxvk-legacy", follow_symlinks=True):
++                    # present but incomplete: the whole set comes from the primary build
++                    dxvk_variant_msg = "DXVK variant: default (legacy-incomplete: " + \
++                            str(dxvk_legacy_missing_files(g_proton.lib_dir))
++                else:
++                    dxvk_variant_msg += "; wine/dxvk-legacy is missing, using the primary DXVK"
+             dxvk_variant_msg += ")"
+             log(dxvk_variant_msg)
+             if g_session.log_file:

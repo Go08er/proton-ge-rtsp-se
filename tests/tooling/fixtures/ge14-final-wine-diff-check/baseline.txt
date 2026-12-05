@@ -1,0 +1,38 @@
+dlls/winealsa.drv/alsa.c:935: trailing whitespace.
++                 /* Center Heights */ 
+dlls/winealsa.drv/alsa.c:938: trailing whitespace.
++                    if (O_FC != -1) { 
+dlls/winealsa.drv/alsa.c:940: trailing whitespace.
++                    } else { 
+dlls/winealsa.drv/alsa.c:941: trailing whitespace.
++                        t1 = O_FL; v1 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:942: trailing whitespace.
++                        t2 = O_FR; v2 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:947: trailing whitespace.
++                    if (O_RL != -1 && O_RR != -1) { 
+dlls/winealsa.drv/alsa.c:948: trailing whitespace.
++                        t1 = O_RL; v1 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:949: trailing whitespace.
++                        t2 = O_RR; v2 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:950: trailing whitespace.
++                    } else if (O_SL != -1 && O_SR != -1) {  
+dlls/winealsa.drv/alsa.c:951: trailing whitespace.
++                        t1 = O_SL; v1 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:952: trailing whitespace.
++                        t2 = O_SR; v2 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:953: trailing whitespace.
++                    } else { 
+dlls/winealsa.drv/alsa.c:954: trailing whitespace.
++                        t1 = O_FL; v1 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:955: trailing whitespace.
++                        t2 = O_FR; v2 = 0.707106781f; 
+dlls/winealsa.drv/alsa.c:959: trailing whitespace.
++                default:  
+dlls/winealsa.drv/alsa.c:960: trailing whitespace.
++                    t1 = O_FL; v1 = 0; 
+dlls/winealsa.drv/alsa.c:961: trailing whitespace.
++                    t2 = O_FR; v2 = 0; 
+dlls/winewayland.drv/wayland_output.c:414: space before tab in indent.
++                               	            struct wp_image_description_info_v1 *info,
+dlls/winewayland.drv/wayland_output.c:415: space before tab in indent.
++                                   	        int32_t r_x, int32_t r_y, int32_t g_x,

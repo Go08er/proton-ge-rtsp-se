@@ -93,7 +93,9 @@ def main() -> None:
         "static NTSTATUS demuxer_filter_packet(",
         "NTSTATUS demuxer_read(",
     )
-    seek = region(unix, "NTSTATUS demuxer_seek(", "NTSTATUS demuxer_stream_lang(")
+    # SE4-P9 (0064): the seek body moves into demuxer_seek_impl(), wrapped by demuxer_seek(); the region starts at the impl when present.
+    seek_start = "NTSTATUS demuxer_seek_impl(" if "NTSTATUS demuxer_seek_impl(" in unix else "NTSTATUS demuxer_seek("
+    seek = region(unix, seek_start, "NTSTATUS demuxer_stream_lang(")
     free_context = region(
         unix,
         "static void demuxer_free_context(",
@@ -159,14 +161,34 @@ def main() -> None:
     # A genuine drained demuxer must retain END_OF_FILE ownership. Only the
     # later generic failure branch is eligible for direct-network mapping.
     filter_errors = "return ret == AVERROR(ENOMEM) ? STATUS_NO_MEMORY : STATUS_DATA_ERROR;" in packet
-    require_order(
-        packet,
-        "input_error = ret < 0 && ret != AVERROR_EOF && ret != AVERROR(EAGAIN);",
-        "if (ret == AVERROR_EOF) return STATUS_END_OF_FILE;",
-        ("if (!demuxer->direct_url) return STATUS_END_OF_FILE;" if filter_errors else
-         "if (!demuxer->direct_url || !input_error) return STATUS_END_OF_FILE;"),
-        "return STATUS_CONNECTION_DISCONNECTED;",
-    )
+    # SE4-P9 (0050 r2): the failure classifier is a block that keeps a data error from being reported as a disconnect unless the
+    # transport cannot vouch for the bytes (demuxer_transport_unreliable). Same ownership order, different spelling.
+    data_error_classifier = "demuxer_transport_unreliable( demuxer )" in packet
+    if data_error_classifier:
+        require_order(
+            packet,
+            "input_error = ret < 0 && ret != AVERROR_EOF && ret != AVERROR(EAGAIN);",
+            "if (ret == AVERROR_EOF) return STATUS_END_OF_FILE;",
+            "if (!demuxer->direct_url) return STATUS_END_OF_FILE;",
+            "if (!input_error)",
+            "if (ret == AVERROR(ENOMEM)) return STATUS_NO_MEMORY;",
+            "return STATUS_DATA_ERROR;",
+            "return STATUS_CONNECTION_DISCONNECTED;",
+        )
+        require(
+            packet,
+            "if (ret == AVERROR_INVALIDDATA && !demuxer_transport_unreliable( demuxer )) return STATUS_DATA_ERROR;",
+            "a demuxer-rejected byte stream on a reliable transport is no longer a data error",
+        )
+    else:
+        require_order(
+            packet,
+            "input_error = ret < 0 && ret != AVERROR_EOF && ret != AVERROR(EAGAIN);",
+            "if (ret == AVERROR_EOF) return STATUS_END_OF_FILE;",
+            ("if (!demuxer->direct_url) return STATUS_END_OF_FILE;" if filter_errors else
+             "if (!demuxer->direct_url || !input_error) return STATUS_END_OF_FILE;"),
+            "return STATUS_CONNECTION_DISCONNECTED;",
+        )
     require(
         packet,
         "input_error = FALSE;",

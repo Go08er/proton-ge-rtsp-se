@@ -36,7 +36,10 @@ def check_seek_ownership(source: str, demuxer: str) -> str:
     create = region(source, "static HRESULT media_source_create",
                     "static HRESULT result_entry_create")
     for body, owner in ((shutdown, "source"), (create, "object")):
-        ordered(body, f"winedmo_demuxer_set_cancelled({owner}->demuxer, TRUE)",
+        # SE4-P9 (0064): the two teardown owners wake a blocked network read through winedmo_demuxer_abort(), which sets the
+        # terminal and cancelled flags (a superset of set_cancelled(TRUE)) and writes the wake byte; same position, same ordering.
+        abort = f"winedmo_demuxer_abort({owner}->demuxer)"
+        ordered(body, abort if abort in body else f"winedmo_demuxer_set_cancelled({owner}->demuxer, TRUE)",
                 f"WaitForSingleObject({owner}->demux_thread, INFINITE)",
                 f"winedmo_demuxer_destroy(&{owner}->demuxer)")
 
@@ -59,7 +62,7 @@ def check_seek_ownership(source: str, demuxer: str) -> str:
     # A serialized ordinary seek must neither cancel nor reset those contexts.
     calls = re.findall(r"winedmo_demuxer_set_cancelled\s*\([^;]+;", source)
     expected = [f"winedmo_demuxer_set_cancelled({owner}->demuxer, TRUE);"
-                for owner in ("source", "object")]
+                for owner in ("source", "object") if f"winedmo_demuxer_abort({owner}->demuxer)" not in source]
     if sorted(calls) != sorted(expected):
         raise ValueError("serialized seek has cancellation outside the two teardown owners")
     ordered(start,

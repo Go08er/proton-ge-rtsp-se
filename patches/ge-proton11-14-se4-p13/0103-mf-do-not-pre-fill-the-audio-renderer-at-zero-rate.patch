@@ -1,0 +1,94 @@
+Subject: [SE4-P13] mf: do not pre-fill the audio renderer while the presentation rate is zero
+
+An application that takes its audio from an audio effect in front of the audio renderer (an IMFMediaEngineEx
+audio effect, as the video players' plugin in VRChat does) played that audio ahead of the picture whenever
+audio preceded the first decodable video frame, as in a stream joined or cut mid-GOP. At the plugin's output
+the audio led by about 60 ms with 1.3 s of such audio and about 80 ms with 3.0 s, with silence at the start
+that grows with it, on stock GE-Proton too: beyond the 45 ms lead limit.
+
+The mechanism. After a source loads, the media engine runs a zero-rate scrub to get its first frame, and
+Play() waits behind it. The session completes the scrub only when the video sink has that frame, so the
+presentation clock is held until then, and the further in the first decodable frame sits, the longer that
+takes: every frame before it is read and decoded first. While the rate is 0 the renderer's clock state is
+running. The requests pending at the zero-rate start fill the queue: each sample that answers one is queued
+and asked for again while the renderer holds less than a buffer (4800 frames, 100 ms). Two were pending in the
+traced join (the renderer's own preroll when its media type is set, before the rate is 0), and the chain stops
+at 6 AAC frames, 128 ms at 48 kHz. Those samples have passed the application's effect by then. The device is
+not started at rate 0, and when the clock starts at rate 1 it starts at the first of them. An application that
+plays the effect's output as it arrives is therefore ahead by the 128 ms it was handed, or by the length of
+the scrub when that is shorter, and the rest of the scrub becomes silence. Nothing re-times that audio at the
+switch.
+
+Evidence, on a test machine with a TEST-ONLY trace (sample times against the presentation clock, which is the
+renderer's own time):
+  - a live RTSP join: at rate 0, with the clock at 0 and the device not started, the renderer received blocks
+    from pts 0 until 6144 frames were queued, and the effect had them 1.2 to 1.3 s before the clock moved (2
+    of 2 joins, and 6 of 6 earlier);
+  - MPEG-TS over HTTP cut mid-GOP 0.075, 1.29 and 3.0 s before a keyframe, on stock GE-Proton11-14: 128 ms
+    passed the effect before the clock moved, 6 of 6;
+  - on SE4-P7 with the trace (12 HTTP starts), the scrub that holds the clock lasted 118-167, 251-279 and
+    400-412 ms at those three leads;
+  - the timestamps were right: the clock started at the first audio sample's time in every start.
+With the plugin's own scrub lengths (about 100 and 181 ms at 1.3 and 3.0 s) the mechanism predicts the
+plugin's measured lead (+47 to +58 and +75 to +86 ms predicted, +58 to +62 and +78 to +80 measured) and its
+silent blocks (0 and about 2.5 predicted, 0 and 2 to 3 measured).
+
+The change: while the rate is 0 the renderer asks for no further sample, neither after queueing one
+(ProcessSample) nor from its render callback; its preroll already does not at rate 0. Samples that answer
+requests issued before the zero-rate start can still arrive: one block per such request (two, 42.7 ms, in the
+traced join) instead of a buffer. At a nonzero rate nothing changes. When a nonzero-rate Start() runs, its
+preroll asks for two samples unless the renderer is already prerolled. SAR_PREROLLED is never set at rate 0,
+but it is set before it: by the preroll when the media type is set, as in the traced join. From the client's
+first period the render callback asks whenever the queue is empty.
+
+What it costs: the zero-rate phase no longer moves audio through the stream. At the switch the renderer holds
+the leftover blocks (two, 42.7 ms, in the traced join; none where nothing was pending) instead of a buffer.
+They play at the client's first period, as before. Without them the first sound comes one round trip, or one
+device period and a round trip, after the client starts. The clock starts at the same sample, and waits for
+it, and the first frame is unchanged. What is smaller is the cushion at the start: the leftover blocks instead
+of 128 ms. An application that played the pre-filled audio early loses that head start. A start that already
+reaches the switch with nothing pre-filled (seekable HTTP, where the start seek's restart flushes the
+renderer) reads -4 to -8 ms at every lead with the plugin. That is where this change should land when no
+request is pending at the zero-rate start. Where two are pending (the RTSP join, stock's HTTP starts) two
+blocks still pass the effect early, and the expected reading is about min(scrub, 42.7 ms) above that base
+(inferred). An application that sets rate 0 on a running session without pausing it now hears the queued audio
+play out and then silence, and the clock stops with it, until the rate returns. Before, playback continued at
+rate 0.
+
+With the lost-start fix in the same file: that fix keeps the device start pending after a zero-rate start, so
+that a later nonzero-rate Start() starts the device on a running clock; its signature was a renderer that had
+queued its first blocks and was never started. This change leaves the device start alone and only keeps the
+queue (nearly) empty at rate 0. On that path the demand comes back through OnClockStart()'s preroll or, when
+the renderer is already prerolled, through the render callback at the client's first period. A lost start now
+shows at most the leftover blocks queued, not a buffer. The lost-start rows are to be rerun with both changes.
+
+The code is upstream Wine's: the scrub ("mfmediaengine: Implement scrubbing") and the renderer's queue and
+request rules, unchanged in GE-Proton11-12, GE-Proton11-14 and this series. Nothing in the headers says what
+the audio renderer pulls at rate 0; the renderer already completes a zero-rate scrub without a sample.
+
+Size: +6 -2, of which 3 comment lines.
+diff --git a/dlls/mf/sar.c b/dlls/mf/sar.c
+--- a/dlls/mf/sar.c
++++ b/dlls/mf/sar.c
+@@ -1912,7 +1912,11 @@
+             hr = stream_queue_sample(renderer, sample);
+         renderer->flags &= ~(SAR_SAMPLE_REQUESTED | SAR_END_OF_SEGMENT_RECEIVED);
+ 
+-        if (renderer->queued_frames < renderer->max_frames && renderer->clock_state == MFCLOCK_STATE_RUNNING)
++        /* A zero-rate run plays nothing: do not fill the queue, and so the stream's transforms, ahead of a clock
++         * that is not moving. Demand resumes at a nonzero rate, from the start's preroll or from the render
++         * callback once the client runs. */
++        if (renderer->queued_frames < renderer->max_frames && renderer->clock_state == MFCLOCK_STATE_RUNNING
++                && renderer->rate != 0.0f)
+         {
+             IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkRequestSample,
+                     &GUID_NULL, S_OK, NULL);
+@@ -2572,7 +2576,7 @@
+ 
+     if (list_empty(&renderer->queue))
+     {
+-        if (!(renderer->flags & SAR_SAMPLE_REQUESTED)
++        if (!(renderer->flags & SAR_SAMPLE_REQUESTED) && renderer->rate != 0.0f
+                 && (renderer->clock_state != MFCLOCK_STATE_STOPPED || renderer->flags & SAR_PREROLLED))
+         {
+             IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);

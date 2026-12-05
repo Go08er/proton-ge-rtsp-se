@@ -70,7 +70,9 @@ def main() -> None:
     presentation = region(engine, "    BSTR current_source;", "    struct effects video_effects;")
     clear = region(engine, "static void media_engine_clear_presentation(",
                    "static void media_engine_clear_effects(")
-    start = region(engine, "static void media_engine_start_playback(",
+    # SE4-P9 (0062b): media_engine_start_playback() returns BOOL (whether the engine lock was released for the call).
+    start = region(engine, "static BOOL media_engine_start_playback(" if "static BOOL media_engine_start_playback(" in engine
+                   else "static void media_engine_start_playback(",
                    "static inline struct media_engine_load_context")
     set_source = region(engine, "static HRESULT media_engine_set_source(",
                         "static HRESULT WINAPI media_engine_Play(")
@@ -126,11 +128,25 @@ def main() -> None:
         "engine->presentation.start_position.hVal.QuadPart = 0;",
         "media_engine_set_flag(engine, FLAGS_ENGINE_SOURCE_PENDING, TRUE);",
     )
-    require_order(
-        start,
-        "IMFMediaSession_Start(engine->session, &GUID_NULL, &engine->presentation.start_position);",
-        "engine->presentation.start_position.vt = VT_EMPTY;",
-    )
+    # Two spellings, the source must match one completely. P7 .. P9d: the pending position is passed to Start, then
+    # reset to VT_EMPTY. SE4-P9 (0062b): the lock may be released for the call, so the pending position is copied
+    # first, reset to VT_EMPTY before the call (a position requested while the lock is released is not erased), and
+    # the copy is passed to Start: still one Start with the pending position, and the pending value consumed once.
+    if "IMFMediaSession_Start(engine->session, &GUID_NULL, &engine->presentation.start_position);" in start:
+        require_order(
+            start,
+            "IMFMediaSession_Start(engine->session, &GUID_NULL, &engine->presentation.start_position);",
+            "engine->presentation.start_position.vt = VT_EMPTY;",
+        )
+    else:
+        require_order(
+            start,
+            "PROPVARIANT position = engine->presentation.start_position;",
+            "engine->presentation.start_position.vt = VT_EMPTY;",
+            "IMFMediaSession_Start(engine->session, &GUID_NULL, &position);",
+        )
+        if start.count("IMFMediaSession_Start(") != 1 or "start_position" in start.split("IMFMediaSession_Start(")[1]:
+            fail("start playback no longer starts the session exactly once with the copied pending position")
 
     require_order(
         session_start,

@@ -161,27 +161,47 @@ class IntegratedSourceTests(unittest.TestCase):
             raise unittest.SkipTest("pass --wine-tree for integrated source contracts")
         cls.source = (WINE_TREE / "dlls/mfmediaengine/video_frame_sink.c").read_text()
 
+    # SE4-P9 (0057 changes the frame sink's queue elements from IMFSample pointers to struct video_frame): the same contract in two
+    # spellings. FORMS[0] is SE4-P7/P8's text (sample), FORMS[1] is the SE4-P9 text (frame); a source must match one form completely.
+    FORMS = (
+        dict(select="if (hr == S_OK) { video_frame_sink_sample_queue_set_presentation(sink, sample); "
+                    "transfer_sample = TRUE; selected_sample = TRUE; sample_pts = *pts; }",
+             push="video_frame_sink_sample_queue_push(sink, sample, TRUE); break;",
+             request="if (transfer_sample) video_frame_sink_stream_request_sample(sink); "
+                     "else if (sink->queue.presentation_sample && !sink->queue.sample_presented)"),
+        dict(select="if (hr == S_OK) { video_frame_sink_sample_queue_set_presentation(sink, frame); "
+                    "transfer_sample = TRUE; selected_sample = TRUE; sample_pts = *pts; }",
+             push="video_frame_sink_sample_queue_push(sink, frame, TRUE); break;",
+             request="if (transfer_sample) video_frame_sink_stream_request_sample(sink); "
+                     "else if (sink->queue.presentation.sample && !sink->queue.sample_presented)"),
+    )
+
+    def form_of(self, source):
+        match = re.search(r"^HRESULT video_frame_sink_get_pts_after\([^;]*?\n\{.*?^}", source, re.M | re.S)
+        body = " ".join(match.group().split()) if match else ""
+        for form in self.FORMS:
+            if form["select"] in body:
+                return form
+        return self.FORMS[0]
+
     def assert_source_contract(self, source):
         match = re.search(r"^HRESULT video_frame_sink_get_pts_after\([^;]*?\n\{.*?^}",
                           source, re.M | re.S)
         self.assertIsNotNone(match, "missing video_frame_sink_get_pts_after")
         body = " ".join(match.group().split())
+        form = self.form_of(source)
         self.assertTrue("selected_sample = FALSE;" in body,
                         "frame tick must initialize per-call selected-frame state")
-        self.assertTrue(
-            "if (hr == S_OK) { video_frame_sink_sample_queue_set_presentation(sink, sample); "
-            "transfer_sample = TRUE; selected_sample = TRUE; sample_pts = *pts; }" in body,
+        self.assertTrue(form["select"] in body,
             "frame tick must save status and PTS when selecting a due frame")
         restore = "if (selected_sample && SUCCEEDED(hr)) { hr = S_OK; *pts = sample_pts; }"
         self.assertTrue(restore in body,
                         "frame tick must restore selected status/PTS without hiding later errors")
         self.assertLess(body.index("video_frame_sink_sample_queue_pop("), body.index(restore))
         self.assertLess(body.index(restore), body.index("LeaveCriticalSection"))
-        self.assertTrue("video_frame_sink_sample_queue_push(sink, sample, TRUE); break;" in body,
+        self.assertTrue(form["push"] in body,
                         "frame tick must retain the future sample in its queue")
-        self.assertTrue(
-            "if (transfer_sample) video_frame_sink_stream_request_sample(sink); "
-            "else if (sink->queue.presentation_sample && !sink->queue.sample_presented)" in body,
+        self.assertTrue(form["request"] in body,
             "frame tick must preserve mutually exclusive request/fallback handling")
 
     def test_integrated_source_reports_selected_frame_without_hiding_errors(self):
@@ -193,7 +213,7 @@ class IntegratedSourceTests(unittest.TestCase):
             ("selected_sample = TRUE;", "/* selection not recorded */"),
             ("sample_pts = *pts;", "/* selected timestamp lost */"),
             ("selected_sample && SUCCEEDED(hr)", "selected_sample"),
-            ("video_frame_sink_sample_queue_push(sink, sample, TRUE);", "/* future frame discarded */"),
+            (self.form_of(self.source)["push"].replace(" break;", ""), "/* future frame discarded */"),
         ):
             with self.subTest(regression=old):
                 mutated = self.source.replace(old, new, 1)

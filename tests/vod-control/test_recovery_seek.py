@@ -176,7 +176,16 @@ class IntegratedSourceTests(unittest.TestCase):
         guard = "if (FAILED(hr) || !(caps & MFSESSIONCAP_SEEK)) return hr;"
         reset = "video_frame_sink_reset(engine->presentation.frame_sink);"
         start = "IMFMediaSession_Start("
-        self.assertTrue(caps + guard in seek,
+        # Two spellings, the source must match one completely. P7 .. P9d: the lookup is directly followed by the guard.
+        # SE4-P9 (0062b): the lookup is bracketed by media_engine_session_call_begin()/_end(), and when the engine lock
+        # was released for the call and the source changed meanwhile (or is pending), the helper returns S_OK before the
+        # guard, so before any reset. The guard itself, and its position before the one reset and the start, are unchanged.
+        bracketed = re.compile(
+            re.escape("media_engine_session_call_begin(engine, &call); " + caps
+                      + "if (media_engine_session_call_end(engine, &call, __func__) "
+                        "&& (!media_engine_source_is_current(engine, generation)")
+            + r"[^;]*\)\) return S_OK; " + re.escape(guard))
+        self.assertTrue(caps + guard in seek or bracketed.search(seek),
                         "seek helper must return before reset when capability lookup fails or seek is unsupported")
         self.assertEqual(seek.count(reset), 1)
         self.assertTrue(start in seek, "seek helper must retain its source-start operation")
@@ -197,6 +206,50 @@ class IntegratedSourceTests(unittest.TestCase):
                 self.assertTrue(mutated != self.source, "mutation anchor missing: " + old)
                 with self.assertRaises(AssertionError):
                     self.assert_source_contract(mutated)
+
+    def seek_helper_bounds(self):
+        head = "static HRESULT media_engine_set_current_time(struct media_engine *engine, double seektime)\n{"
+        begin = self.source.index(head)
+        return begin, self.source.index("\n}\n", begin)
+
+    def test_guard_removed_or_reset_moved_before_it_is_rejected(self):
+        # The two forms differ in what precedes the guard, not in the guard: these mutations hold for both.
+        begin, end = self.seek_helper_bounds()
+        seek = self.source[begin:end]
+        guard = "if (FAILED(hr) || !(caps & MFSESSIONCAP_SEEK))"
+        reset = "    video_frame_sink_reset(engine->presentation.frame_sink);\n"
+        self.assertEqual(seek.count(guard), 1)
+        self.assertEqual(seek.count(reset), 1)
+        for label, altered in (
+            ("guard removed", seek.replace(guard + "\n        return hr;\n", "", 1)),
+            ("reset moved before the guard", seek.replace(reset, "", 1).replace(guard, reset + "    " + guard, 1)),
+        ):
+            with self.subTest(regression=label):
+                self.assertTrue(altered != seek, "mutation anchor missing: " + label)
+                with self.assertRaises(AssertionError):
+                    self.assert_source_contract(self.source[:begin] + altered + self.source[end:])
+
+    def test_bracketed_lookup_must_return_before_the_guard_and_the_reset(self):
+        # Only the SE4-P9 spelling: the stale-source return stays ahead of the guard and the reset, and the
+        # capabilities lookup stays inside its call_begin()/_end() pair.
+        begin, end = self.seek_helper_bounds()
+        seek = self.source[begin:end]
+        if "media_engine_session_call_begin(engine, &call);\n    hr = IMFMediaSession_GetSessionCapabilities" not in seek:
+            self.skipTest("tree has the P7 spelling of the capability lookup")
+        reset = "    video_frame_sink_reset(engine->presentation.frame_sink);\n"
+        bracket = "media_engine_session_call_begin(engine, &call);\n    hr = IMFMediaSession_GetSessionCapabilities"
+        for label, altered in (
+            ("lookup outside its call_begin", seek.replace(bracket, "hr = IMFMediaSession_GetSessionCapabilities", 1)),
+            ("stale-source return dropped",
+             seek.replace("media_engine_session_call_end(engine, &call, __func__) && (!media_engine_source_is_current(engine, generation)",
+                          "(media_engine_source_is_current(engine, generation) && FALSE", 1)),
+            ("reset before the stale-source return",
+             seek.replace(reset, "", 1).replace("    if (media_engine_session_call_end", reset + "    if (media_engine_session_call_end", 1)),
+        ):
+            with self.subTest(regression=label):
+                self.assertTrue(altered != seek, "mutation anchor missing: " + label)
+                with self.assertRaises(AssertionError):
+                    self.assert_source_contract(self.source[:begin] + altered + self.source[end:])
 
     def test_either_missing_inflight_guard_is_rejected(self):
         start = self.source.index("static HRESULT WINAPI media_engine_OnVideoStreamTick")

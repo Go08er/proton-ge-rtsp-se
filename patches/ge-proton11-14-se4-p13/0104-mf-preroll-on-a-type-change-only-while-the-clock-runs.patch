@@ -1,0 +1,71 @@
+Subject: [SE4-P13] mf: preroll the audio renderer on a media type change only while its clock runs
+
+With "mf: do not pre-fill the audio renderer while the presentation rate is zero" applied, an application that
+takes its audio from an audio effect in front of the audio renderer still gets two samples (42.7 ms of AAC at
+48 kHz) before the presentation clock runs. They answer two requests that are already pending when the
+media engine's zero-rate scrub starts. That scrub holds the clock until the first video frame, so any scrub
+longer than the two samples leaves the application about 45 ms ahead where an ordinary start sits near zero.
+At the plugin's output the A/V offset follows the audio handed out before the clock runs almost one for one
+(slope -1.04, r -0.95, over 39 desktop starts), so this is a step of about 40 ms that depends on how far
+the first decodable frame lies.
+
+Where the two requests come from. When its stream's media type is set, the renderer creates a new audio
+client and, if the type differs from its own on the renderer's items, queues MEStreamSinkFormatInvalidated
+and prerolls: two MEStreamSinkRequestSample events, and SAR_PREROLLED set. During topology resolution that
+happens before any clock start, while the renderer's rate is still its initial 1.0, so the preroll's
+zero-rate test does not stop it. The session then serves both requests during the zero-rate scrub, and the
+start at rate 1 prerolls nothing because SAR_PREROLLED is already set. Where the effect is absent the type
+matches, no such preroll is issued, and the start's own preroll makes the first request.
+
+The change: on a type change, preroll only while the clock is running. Otherwise the next start does it.
+Creating the new client clears SAR_PREROLLED. OnClockStart prerolls on success, OnClockRestart prerolls when
+the clock was not running, and the preroll does nothing at rate 0. So a zero-rate start requests nothing,
+and the switch to rate 1 issues the two requests: the path the matching type already takes.
+
+Evidence, on a test machine with a TEST-ONLY trace, live RTSP joins through an effect at audio leads of 1.3
+to 4.0 s:
+  - one type-change preroll was issued before any clock start (rate 1.0, clock state invalid, before the
+    rate-0 change), in 12 of 12 joins on each of two builds;
+  - with the pre-fill change, exactly two samples were answered at rate 0 and queued, in 12 of 12;
+  - without the effect (the type matches): no preroll before the start, nothing answered at rate 0, and the
+    first request came from the start's own preroll 1.6 to 3.8 ms after the device start, in 48 of 48
+    starts, with no device underrun on the RTSP joins;
+  - with this change and the pre-fill change, through the effect on RTSP joins of the same kind: the
+    type change still came before any clock start in 12 of 12, but issued no request; nothing was
+    answered, queued or passed the effect at rate 0 (12 of 12, and 6 of 6 MPEG-TS-over-HTTP starts); the
+    first request came from the start's own preroll 1.7 to 2.1 ms after the device start; no device
+    underrun, and the presentation clock never held a value for 30 ms in the first 500 ms. One join with
+    four of ten CPU cores held busy showed the same, with the first request at 2.3 ms.
+
+What it changes besides. Requests that a renderer used to have pending before its first start are issued
+at that start instead, in the same number. A type change while paused no longer asks for samples then. Any
+that arrived before the restart were not queued. The restart prerolls instead, in the same number. A type
+change while running is unchanged. So are NotifyPreroll and the format-invalidation event. Wine's mf tests
+do not reach this branch: test_sar sets the renderer's own media type, which matches, so neither the
+format-invalidation event nor this preroll is issued there. Their request checks follow OnClockStart and are
+unaffected.
+
+With the pre-fill change, a zero-rate run neither asks again nor holds requests from before it. At rate 0
+only a sample that was requested at rate 1 and answered after the rate changed can still arrive.
+
+The code is upstream Wine's: the type-change preroll ("mf: Send format invalidation event when new type is
+set for SAR stream") and the preroll's zero-rate test ("mf: Implement Scrubbing in SAR"). It is unchanged
+in GE-Proton11-12, GE-Proton11-14 and this series, whose renderer changes leave this call alone.
+
+Size: +5 -1, of which 3 comment lines.
+diff --git a/dlls/mf/sar.c b/dlls/mf/sar.c
+--- a/dlls/mf/sar.c
++++ b/dlls/mf/sar.c
+@@ -2335,7 +2335,11 @@
+             {
+                 IMFMediaEventQueue_QueueEventParamVar(renderer->stream_event_queue, MEStreamSinkFormatInvalidated, &GUID_NULL,
+                         S_OK, NULL);
+-                audio_renderer_preroll(renderer);
++                /* Unless the clock is running, leave the requests to the next start: the new client cleared SAR_PREROLLED,
++                 * and a start at a nonzero rate prerolls. Requested now, they would be served by a zero-rate scrub, ahead
++                 * of a clock that is not moving. */
++                if (renderer->clock_state == MFCLOCK_STATE_RUNNING)
++                    audio_renderer_preroll(renderer);
+             }
+         }
+     }

@@ -1,0 +1,36 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P13] mfmediaengine: do not seek the presentation of a replaced source
+
+SetSource() leaves the previous presentation installed until the new one
+is, and it stays installed when there is no new one: after SetSource(NULL),
+and after a source that could not be opened. A seek made then was sent to
+the session, which started the replaced source at the new position. Since
+the session's events name their presentation, the Started event of that
+start is ignored as an event of a replaced source, so the seek was never
+reported complete: SEEKING was delivered, SEEKED never was, and IsSeeking()
+stayed true until the next SetSource().
+
+A seek is now ignored while the installed presentation is not the current
+source's, as it already is while a source is pending and while there is no
+presentation at all.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -3309,8 +3309,13 @@
+     HRESULT hr;
+ 
+     /* Keep the old Ex readiness guard on the shared path: while a new source
+-     * loads, session capabilities can still belong to the outgoing topology. */
+-    if ((engine->flags & FLAGS_ENGINE_SOURCE_PENDING) || !engine->presentation.pd)
++     * loads, session capabilities can still belong to the outgoing topology.
++     * So they do while the installed presentation is still a replaced source's,
++     * after SetSource(NULL) or a source that could not be opened: a seek would
++     * start that source, and the session's events about it are ignored, so the
++     * seek would never be reported complete. */
++    if ((engine->flags & FLAGS_ENGINE_SOURCE_PENDING) || !engine->presentation.pd
++            || engine->presentation.generation != engine->source_generation)
+         return S_OK;
+ 
+     seektime = min(max(0, seektime), engine->duration);

@@ -1,0 +1,395 @@
+From: RTSP-on-GE development <noreply@localhost>
+Subject: [PATCH] avformat/network: let a per-thread wake fd end blocking waits
+
+libavformat's network code returns from a blocking wait only when data
+arrives, a timeout passes, or its AVIOInterruptCB is next checked: the poll in
+ff_network_wait_fd() and ff_poll_interrupt() (and the RTSP/UDP and RTP polls)
+is at most 100 ms (POLLING_TIME), and the live-HLS playlist wait and the HTTP
+reconnect delay sleep in chunks of the same length with av_usleep(). A caller
+that sets the state its interrupt callback reports therefore waits for the next
+packet, or up to 100 ms on a quiet or stalled connection, before the blocked
+thread notices.
+
+Add avformat_set_thread_wake_fd(fd). While a descriptor is installed for the
+calling thread, every such wait also waits for it to become readable, and
+returns AVERROR_EXIT at once when it is: ff_network_wait_fd() and
+ff_poll_interrupt() (tcp, udp, unix, connect, accept), the RTSP/UDP poll in
+udp_read_packet(), rtp_read(), ff_network_sleep_interruptible() (HTTP
+reconnect delays) and the HLS playlist-reload wait. AVERROR_EXIT is what the
+interrupt callback produces, so every caller's existing path is taken (HTTP's
+read loop breaks out on it and does not reconnect).
+
+The condition is level triggered: while the descriptor stays readable every
+later wait of the thread returns AVERROR_EXIT at once, so a wake-up written just
+before the thread blocks is not lost. It is a thread attribute and not a context
+one (a thread-local, installed by the caller around each call into libavformat);
+the default, -1, leaves every wait exactly as before. The caller owns the
+descriptor.
+
+ff_poll_wake() copies the revents of the caller's descriptors back also when
+poll() times out (poll() clears every revents, a caller that reuses its array
+must not see an earlier poll's flags), and it keeps errno across the av_free()
+of its heap copy of the descriptors (more than seven of them, an RTSP session
+with four or more streams), so that the EINTR of a failed poll() reaches its
+callers unchanged.
+
+avformat_set_thread_wake_deadline(t) bounds the same waits by a point in
+time (av_gettime_relative()), for a caller that has to bound one last
+operation, such as the RTSP TEARDOWN written while a cancelled source is
+closed, and has no descriptor to wake it with. A wait that would end after
+the deadline ends at it and returns AVERROR_EXIT; a wait that starts after it
+still looks once, without blocking, whether the descriptor is ready, so a
+write to a socket with room in its send buffer is not refused; a non-blocking
+poll is left alone. It is a thread attribute like the wake fd, and it needs no
+descriptor: a timerfd armed for the purpose can fail to be created, and does
+not exist on every platform.
+
+A sleep bounded by that deadline, or by the caller's length, is restarted
+when a signal interrupts it (EINTR) and runs to its absolute end: it is
+neither the end of the sleep nor, with a deadline still in the future, the
+deadline. ff_sleep_wake() returns AVERROR_EXIT only when the wake fd is
+readable or when the deadline was reached, 0 when the requested time has
+passed, and the error of a failing poll()/av_usleep() as it is.
+
+This is project-authored, not an upstream FFmpeg commit.
+---
+diff --git a/libavformat/avformat.h b/libavformat/avformat.h
+index ee0dddd..362d31f 100644
+--- a/libavformat/avformat.h
++++ b/libavformat/avformat.h
+@@ -1930,6 +1930,48 @@ const char *avformat_license(void);
+  */
+ int avformat_network_init(void);
+ 
++/**
++ * Let the caller wake the blocking network waits of the calling thread.
++ *
++ * Every wait of libavformat's network code that normally ends only when data
++ * arrives, a timeout passes or the AVIOInterruptCB is checked again (a poll of
++ * at most 100 ms, or a sleep of that length) also waits for @p fd to become
++ * readable, and returns AVERROR_EXIT as soon as it is. The condition is level
++ * triggered: while @p fd stays readable every later wait of the thread returns
++ * AVERROR_EXIT at once, so a wake-up written just before the thread blocks is
++ * not lost. It is a thread attribute, not a context one: install it on every
++ * thread that calls into libavformat for the contexts to be woken, and clear
++ * it (-1) when the call returns. The caller owns @p fd and must keep it open
++ * while it is installed.
++ *
++ * The usual use is a non-blocking pipe whose write end another thread writes
++ * after it has set the state its AVIOInterruptCB reports, so that the code
++ * that wakes up sees AVERROR_EXIT and a set interrupt.
++ *
++ * @param fd readable-to-wake descriptor, or -1 to clear
++ */
++void avformat_set_thread_wake_fd(int fd);
++
++/**
++ * Bound the blocking network waits of the calling thread by a point in time.
++ *
++ * While a deadline is installed, every wait of libavformat's network code that
++ * is covered by avformat_set_thread_wake_fd() also ends at @p deadline_us, and
++ * returns AVERROR_EXIT when it ended because of that and not because the
++ * descriptor it waits for became ready. A wait that starts after the deadline
++ * still checks readiness once, without blocking, so an operation that can be
++ * completed at once (a write to a socket with room in its send buffer) is not
++ * refused. @p deadline_us is a time of av_gettime_relative(); 0 removes the
++ * deadline. Like the wake fd it is a thread attribute: install it around the
++ * call into libavformat and clear it when the call returns.
++ *
++ * It needs no descriptor and so cannot fail; the usual use is a bounded last
++ * write, e.g. an RTSP TEARDOWN while closing a source that was cancelled.
++ *
++ * @param deadline_us av_gettime_relative() time, or 0 to clear
++ */
++void avformat_set_thread_wake_deadline(int64_t deadline_us);
++
+ /**
+  * Undo the initialization done by avformat_network_init. Call it only
+  * once for each time you called avformat_network_init.
+diff --git a/libavformat/avio.c b/libavformat/avio.c
+index b146ac9..a63b327 100644
+--- a/libavformat/avio.c
++++ b/libavformat/avio.c
+@@ -859,6 +859,34 @@ int ff_check_interrupt(AVIOInterruptCB *cb)
+     return 0;
+ }
+ 
++#if HAVE_THREADS
++static _Thread_local int thread_wake_fd = -1;
++static _Thread_local int64_t thread_wake_deadline;
++#else
++static int thread_wake_fd = -1;
++static int64_t thread_wake_deadline;
++#endif
++
++void avformat_set_thread_wake_fd(int fd)
++{
++    thread_wake_fd = fd;
++}
++
++int ff_get_thread_wake_fd(void)
++{
++    return thread_wake_fd;
++}
++
++void avformat_set_thread_wake_deadline(int64_t deadline_us)
++{
++    thread_wake_deadline = deadline_us;
++}
++
++int64_t ff_get_thread_wake_deadline(void)
++{
++    return thread_wake_deadline;
++}
++
+ int ff_rename(const char *url_src, const char *url_dst, void *logctx)
+ {
+     int ret = ffurl_move(url_src, url_dst);
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 5b1dc45..73855e8 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -27,9 +27,13 @@
+  * https://www.rfc-editor.org/rfc/rfc8216.txt
+  */
+ 
++#include "config.h"
+ #include "config_components.h"
+ 
+ #include "libavformat/http.h"
++#if CONFIG_NETWORK
++#include "libavformat/network.h"
++#endif
+ #include "libavutil/aes.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/avassert.h"
+@@ -1811,7 +1815,12 @@ reload:
+             while (av_gettime_relative() - v->last_load_time < reload_interval) {
+                 if (ff_check_interrupt(c->interrupt_callback))
+                     return AVERROR_EXIT;
++#if CONFIG_NETWORK
++                if (ff_sleep_wake(100*1000) < 0)
++                    return AVERROR_EXIT;
++#else
+                 av_usleep(100*1000);
++#endif
+             }
+             /* Enough time has elapsed since the last reload */
+             goto reload;
+diff --git a/libavformat/network.c b/libavformat/network.c
+index a7026ac..1024cf3 100644
+--- a/libavformat/network.c
++++ b/libavformat/network.c
+@@ -63,12 +63,106 @@ int ff_network_init(void)
+     return 1;
+ }
+ 
++int ff_poll_wake(struct pollfd *fds, nfds_t nfds, int timeout)
++{
++    int wake = ff_get_thread_wake_fd();
++    int64_t deadline = ff_get_thread_wake_deadline();
++    struct pollfd small[8], *p = small;
++    int bounded = 0;
++    nfds_t i;
++    int ret;
++
++    if (deadline) {
++        int64_t left = deadline - av_gettime_relative();
++        int left_ms = left <= 0 ? 0 : (int)FFMIN((left + 999) / 1000, INT_MAX);
++
++        /* The deadline ends this wait if it comes before the caller's timeout (a non-blocking poll is left alone).
++         * Round up: the wait must not end before the deadline. */
++        if (timeout < 0 || left_ms < timeout) {
++            timeout = left_ms;
++            bounded = 1;
++        }
++    }
++    if (wake < 0) {
++        ret = poll(fds, nfds, timeout);
++        return ret == 0 && bounded ? AVERROR_EXIT : ret;
++    }
++    if (nfds >= FF_ARRAY_ELEMS(small) && !(p = av_malloc_array(nfds + 1, sizeof(*p)))) {
++        ret = poll(fds, nfds, timeout);
++        return ret == 0 && bounded ? AVERROR_EXIT : ret;
++    }
++    memcpy(p, fds, nfds * sizeof(*p));
++    p[nfds] = (struct pollfd){ .fd = wake, .events = POLLIN };
++    ret = poll(p, nfds + 1, timeout);
++    if (ret >= 0) {
++        /* poll() clears every revents on a timeout too. */
++        for (i = 0; i < nfds; i++)
++            fds[i].revents = p[i].revents;
++        if (ret > 0 && p[nfds].revents)
++            ret = AVERROR_EXIT;
++        else if (ret == 0 && bounded)
++            ret = AVERROR_EXIT;
++    }
++    if (p != small) {
++        /* The caller reads errno after a failed poll (EINTR is retried): av_free() must not change it. */
++        int saved_errno = errno;
++        av_free(p);
++        errno = saved_errno;
++    }
++    return ret;
++}
++
++int ff_sleep_wake(int64_t usec)
++{
++    int wake = ff_get_thread_wake_fd();
++    int64_t deadline = ff_get_thread_wake_deadline();
++    struct pollfd p = { .fd = wake, .events = POLLIN };
++    int64_t end;
++    int bounded = 0;
++
++    if (usec <= 0)
++        return 0;
++    end = av_gettime_relative() + usec;
++    if (deadline && deadline < end) {
++        end = deadline;
++        bounded = 1;
++    }
++    /* Sleep until the absolute end, however often the sleep is interrupted: a signal (EINTR) is not the end of the
++     * sleep, and not the deadline either. Only the wake fd, an error, or reaching the end leave the loop. */
++    for (;;) {
++        int64_t left = end - av_gettime_relative();
++        int ret;
++
++        if (left <= 0)
++            break;
++        if (wake < 0) {
++            /* av_usleep() restarts itself after EINTR; any other failure is the caller's to see. */
++            ret = av_usleep(left);
++            if (ret < 0)
++                return ret;
++            continue;
++        }
++        /* Round up: a wake-up must not make the caller wake early and spin. */
++        ret = poll(&p, 1, (left + 999) / 1000);
++        if (ret > 0)
++            return AVERROR_EXIT;
++        if (ret < 0) {
++            int err = ff_neterrno();
++            if (err != AVERROR(EINTR))
++                return err;
++        }
++    }
++    return bounded ? AVERROR_EXIT : 0;
++}
++
+ int ff_network_wait_fd(int fd, int write)
+ {
+     int ev = write ? POLLOUT : POLLIN;
+     struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
+     int ret;
+-    ret = poll(&p, 1, POLLING_TIME);
++    ret = ff_poll_wake(&p, 1, POLLING_TIME);
++    if (ret == AVERROR_EXIT)
++        return ret;
+     return ret < 0 ? ff_neterrno() : p.revents & (ev | POLLERR | POLLHUP) ? 0 : AVERROR(EAGAIN);
+ }
+ 
+@@ -106,7 +200,8 @@ int ff_network_sleep_interruptible(int64_t timeout, AVIOInterruptCB *int_cb)
+         if (time_left <= 0)
+             return AVERROR(ETIMEDOUT);
+ 
+-        av_usleep(FFMIN(time_left, POLLING_TIME * 1000));
++        if (ff_sleep_wake(FFMIN(time_left, POLLING_TIME * 1000)) < 0)
++            return AVERROR_EXIT;
+     }
+ }
+ 
+@@ -162,8 +257,10 @@ static int ff_poll_interrupt(struct pollfd *p, nfds_t nfds, int timeout,
+     do {
+         if (ff_check_interrupt(cb))
+             return AVERROR_EXIT;
+-        ret = poll(p, nfds, POLLING_TIME);
++        ret = ff_poll_wake(p, nfds, POLLING_TIME);
+         if (ret != 0) {
++            if (ret == AVERROR_EXIT)
++                return ret;
+             if (ret < 0)
+                 ret = ff_neterrno();
+             if (ret == AVERROR(EINTR))
+diff --git a/libavformat/network.h b/libavformat/network.h
+index 7c72c90..c628120 100644
+--- a/libavformat/network.h
++++ b/libavformat/network.h
+@@ -86,6 +86,25 @@ void ff_tls_deinit(void);
+ 
+ int ff_network_wait_fd(int fd, int write);
+ 
++/**
++ * poll() that also waits on the calling thread's wake fd (see
++ * avformat_set_thread_wake_fd()) and ends at the calling thread's deadline
++ * (see avformat_set_thread_wake_deadline()).
++ *
++ * @return AVERROR_EXIT if the wake fd is readable, or the deadline ended the
++ *         wait with nothing ready; else what poll() returns (revents of fds are
++ *         filled in as for poll())
++ */
++int ff_poll_wake(struct pollfd *fds, nfds_t nfds, int timeout);
++
++/**
++ * Sleep for usec microseconds, or less if the calling thread's wake fd
++ * becomes readable or its deadline passes.
++ *
++ * @return 0 after sleeping, AVERROR_EXIT if woken or cut short by the deadline
++ */
++int ff_sleep_wake(int64_t usec);
++
+ /**
+  * This works similarly to ff_network_wait_fd, but waits up to 'timeout' microseconds
+  * Uses ff_network_wait_fd in a loop
+diff --git a/libavformat/rtpproto.c b/libavformat/rtpproto.c
+index c4309c1..303e6ba 100644
+--- a/libavformat/rtpproto.c
++++ b/libavformat/rtpproto.c
+@@ -376,7 +376,9 @@ static int rtp_read(URLContext *h, uint8_t *buf, int size)
+     for(;;) {
+         if (ff_check_interrupt(&h->interrupt_callback))
+             return AVERROR_EXIT;
+-        n = poll(p, 2, poll_delay);
++        n = ff_poll_wake(p, 2, poll_delay);
++        if (n == AVERROR_EXIT)
++            return n;
+         if (n > 0) {
+             /* first try RTCP, then RTP */
+             for (i = 1; i >= 0; i--) {
+diff --git a/libavformat/rtsp.c b/libavformat/rtsp.c
+index f2927f4..458a58b 100644
+--- a/libavformat/rtsp.c
++++ b/libavformat/rtsp.c
+@@ -2300,7 +2300,9 @@ static int udp_read_packet(AVFormatContext *s, RTSPStream **prtsp_st,
+             return AVERROR_EXIT;
+         if (wait_end && wait_end - av_gettime_relative() < 0)
+             return AVERROR(EAGAIN);
+-        n = poll(p, rt->max_p, POLLING_TIME);
++        n = ff_poll_wake(p, rt->max_p, POLLING_TIME);
++        if (n == AVERROR_EXIT)
++            return n;
+         if (n > 0) {
+             int j = rt->rtsp_hd ? 1 : 0;
+             for (i = 0; i < rt->nb_rtsp_streams; i++) {
+diff --git a/libavformat/url.h b/libavformat/url.h
+index 0784d77..fe0d538 100644
+--- a/libavformat/url.h
++++ b/libavformat/url.h
+@@ -281,6 +281,18 @@ int ffurl_shutdown(URLContext *h, int flags);
+  */
+ int ff_check_interrupt(AVIOInterruptCB *cb);
+ 
++/**
++ * The file descriptor installed for the calling thread with
++ * avformat_set_thread_wake_fd(), or -1.
++ */
++int ff_get_thread_wake_fd(void);
++
++/**
++ * The deadline installed for the calling thread with
++ * avformat_set_thread_wake_deadline(), or 0.
++ */
++int64_t ff_get_thread_wake_deadline(void);
++
+ /* udp.c */
+ int ff_udp_set_remote_url(URLContext *h, const char *uri);
+ int ff_udp_get_local_port(URLContext *h);

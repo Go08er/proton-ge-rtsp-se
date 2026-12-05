@@ -128,11 +128,41 @@ def main() -> None:
             "pause completion can leave stale waiting/play scheduling state")
     require(rate, pending_clear,
             "rate completion can leave stale waiting/play scheduling state")
-    require(paused, "scrubbing = !!(engine->flags & FLAGS_ENGINE_SCRUBBING);",
-            "pause completion does not snapshot scrub ownership")
+    # The snapshot and the rate restore each have two spellings, detected independently (a series may carry 0072
+    # without 0062b), and the source must match one spelling of each completely.
+    # Snapshot, P7 .. P9b: plain. SE4-P9 (0072): the event is classified first and a stale event (the pause of a
+    # replaced source) owns no scrub: `stale = ...; if (stale && PAUSE_PENDING && playback_requested) {clear; break;}`
+    # and `scrubbing = !stale && ...`.
+    # Rate restore, P7 .. P9c: `if (scrubbing) media_engine_set_rate(...)`. SE4-P9 (0062b): the lock may be released for
+    # the call, so `if (scrubbing && media_engine_set_rate(...) && (source or event no longer current)) break;`.
+    plain_snapshot = "scrubbing = !!(engine->flags & FLAGS_ENGINE_SCRUBBING);"
+    stale_snapshot = "scrubbing = !stale && !!(engine->flags & FLAGS_ENGINE_SCRUBBING);"
+    if plain_snapshot in paused:
+        snapshot = plain_snapshot
+    elif stale_snapshot in paused:
+        snapshot = stale_snapshot
+        # The stale event's own early exit (it still completes a pending Pause of the new source, and nothing else)
+        # comes first and is why the ordering below is taken from the snapshot on.
+        require_order(
+            paused,
+            "stale = media_engine_session_event_is_stale(engine, event);",
+            "if (stale && (engine->flags & FLAGS_ENGINE_PAUSE_PENDING) && engine->playback_requested)",
+            "media_engine_set_flag(engine, FLAGS_ENGINE_PAUSE_PENDING, FALSE);",
+            snapshot,
+        )
+    else:
+        fail("pause completion does not snapshot scrub ownership")
+    rate_restore_call = "if (scrubbing && media_engine_set_rate(engine, FALSE, engine->default_playback_rate)"
+    if rate_restore_call in paused:
+        rate_restore = rate_restore_call
+        require(paused, "&& (!media_engine_source_is_current(engine, generation)",
+                "rate restore does not re-check the source after the lock may have been released")
+    else:
+        rate_restore = "if (scrubbing)"
     require_order(
-        paused,
-        "if (scrubbing)",
+        paused[paused.index(snapshot):],
+        snapshot,
+        rate_restore,
         "if (engine->flags & FLAGS_ENGINE_PAUSE_PENDING)",
         "media_engine_set_flag(engine, FLAGS_ENGINE_PAUSE_PENDING, FALSE);",
         "if (!engine->playback_requested)",

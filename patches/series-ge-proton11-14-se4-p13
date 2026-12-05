@@ -1,0 +1,108 @@
+# SE4-P13 = SE4-P12's Wine series ported to GE-Proton11-14 (G2; GE 777d72b4, Wine a47c73f5), in SE4-P12's order (49 patches),
+# then the new SE4-P13 patches (7): 0103-mf-do-not-pre-fill-the-audio-renderer-at-zero-rate.patch 0104-mf-preroll-on-a-type-change-only-while-the-clock-runs.patch 0107b-winedmo-keep-reading-while-a-sample-request-waits-on-an-empty-stream.patch 0111b-winedmo-read-a-finite-source-to-its-end-while-a-stream-is-starved.patch 0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end.patch 0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close.patch 0109c-mciavi32-dont-resize-window-if-width-height-are-zero.patch
+# Patch dir patches/ge-proton11-14-se4-p13/ holds all 56 (the 49 ported ones are G2's files byte for byte; G2's NOTES.md records how each was ported).
+# FFmpeg: SE4-P7's modules plus the companions patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch (pin keys PIN_FFMPEG_WAKE_FD_*), then patches/proposed/ffmpeg-export-http-resource-size-and-hls-playlist-end.patch (applied last; pin keys PIN_FFMPEG_EXPORTS_*).
+# Launcher policy: dxvk-legacy-verified-ge14 (0002 with its context refreshed for GE-Proton11-14, then 0003); both DXVK modules as SE4-P7's.
+# Order source: the candidate's series file, sha256 ce201022ab53e592159d6d9685e31d49fa7328dd5b1f33a9c3403db5aeb72011.
+# --- SE4-P12 series header, unchanged:
+# SE4-P12 = SE4-P7 (below; 36 Wine patches, byte copies in patches/ge-proton11-12-se4-p12/) plus the P12 Wine series appended after 0048, in this order
+# (replacing and extending SE4-P8's 0049-0052; the P12 patches are full patches against SE4-P7's source): 0051-mfmediaengine-drop-notifications-of-a-replaced-source.patch 0060-mfmediaengine-a-failed-start-is-not-the-start-of-the-source.patch 0065-mf-start-a-stopped-session-on-a-stopped-presentation-clock.patch 0072-mf-mfmediaengine-name-the-presentation-of-the-session-events.patch 0082-mfmediaengine-do-not-seek-the-presentation-of-a-replaced-source.patch 0083-mfmediaengine-do-not-start-the-presentation-of-a-replaced-source.patch 0056-winedmo-deliver-hevc-parameter-sets-on-hls-init-changes.patch 0064-winedmo-wake-blocking-network-waits-when-a-source-shuts-down.patch 0067-winedmo-send-rtsp-teardown-when-a-source-is-closed.patch 0074-winedmo-hand-out-stream-format-blobs-allocated-with-cotaskmemalloc.patch 0071-mmdevapi-do-not-tear-down-the-sound-driver-at-process-exit.patch 0101-mf-start-the-audio-renderer-after-a-zero-rate-start.patch 0102-mfmediaengine-do-not-loop-a-source-that-ends-where-it-starts.patch
+# FFmpeg: SE4-P7's modules plus the companion patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch (applied last; pin keys PIN_FFMPEG_WAKE_FD_*).
+# Launcher policy: dxvk-legacy-verified (0002, then 0003), as SE4-P8; both DXVK modules are SE4-P7's. Order source: order from the candidate's series file, sha256 c7c83e185d97df3045bb87b8958bca52b63675c6537f2afdda166205a00f7085.
+# --- SE4-P7 series header, unchanged:
+# SE4-P7 = SE4-P6 (below; byte-identical Wine series, 36 patches) plus dual DXVK. The Wine series is identical to SE4-P6 for now (phase B may
+# append media patches). The dual-DXVK feature carries no Wine patch: it is the pin's dxvk-legacy Makefile.in build module
+# (patches/proposed/dxvk-legacy-build-module.patch) and the launcher patch patches/proton/0002-launcher-add-dxvk-legacy-selection.patch.
+# --- SE4-P6 series header, unchanged:
+# SE4-P6 = SE4-P4 (below, byte-identical Wine series, 34 patches; FFmpeg companions E5 and E6 as in the pin) plus two new Wine patches:
+# 0046 (mfmediaengine: never call the application with the engine lock held; touches only dlls/mfmediaengine/main.c) and
+# 0048 (mf: never hold the audio renderer lock across audio driver calls; touches only dlls/mf/sar.c).
+# --- SE4-P4 series header, unchanged:
+# SE4-P4 = SE4-P3 (below, byte-identical, 34 patches). Wine series identical to SE4-P3; SE4-P4 adds the FFmpeg companion E6, see the pin
+# (patches/proposed/ffmpeg-hls-announce-changed-init-codec-config.patch, libavformat/hls.c only).
+# --- SE4-P3 series header, unchanged:
+# SE4-P3 = SE4-P2 (below, byte-identical, 33 patches) plus one new patch, 0044 (winedmo's live-HLS timestamp
+# clamp froze video through a Twitch stitched ad): a backward timestamp step at a discontinuity is now
+# continued on the same timeline instead of being clamped. Touches only dlls/winedmo/unix_demuxer.c.
+# Same base and rules as SE4-P2: apply strictly after GE ge-video-rework, to the GE-Proton11-12 pre-series
+# Wine tree (cd3186c1); every patch applies at zero offset and zero fuzz.
+# --- SE4-P2 series header, unchanged:
+# SE4-P2 = SE4-P1 (below, byte-identical, 32 patches) plus one new patch, 0043 (finding F1 of the SE4-P1
+# install review): a presentation descriptor created before the first Start, or after Stop, selected no
+# stream, because GE-Proton11-12's base filters the descriptor's selection on 'active' and 0002 keeps
+# streams inactive until Start. 0043 reports the selection from its own per-stream field instead.
+# Same base and rules as SE4-P1: apply strictly after GE ge-video-rework, to the GE-Proton11-12 pre-series
+# Wine tree (cd3186c1); every patch applies at zero offset and zero fuzz.
+# --- SE4-P1 series header, unchanged:
+# SE4-P1 = the SE3 Wine series (34 patches) rebased onto GE-Proton11-12 (32 patches), with the
+# maintainer-approved SE4-P1 policy decisions (SE3-P2-DEV.md, 2026-11-08).
+# Apply strictly after GE ge-video-rework, to the GE-Proton11-12 pre-series Wine tree; every patch
+# applies at zero offset and zero fuzz. SE3 file numbering is kept.
+# Dropped: 0012 (identical to GE's post-series hotfix winewayland-advertise-openvr-openxr-device-extensions)
+# and 0040 (HLS segment retry spacing and seg_max_retry).
+# Modified ([SE4-P1] in the subject): 0001/0002 (GE's protocol list for every HTTP/HLS open, URLMon
+# fallback removed, IS_LIVE = network source without a duration), 0008 (WAITING/PLAYING on rebuffer only
+# for a source that is not live), 0024 (403 retry without the fallback's variable), 0026/0027 (reduced to
+# what GE 0103/0100 lack), 0032 (no forced reconnect for HLS segment, key and playlist requests).
+# Refreshed context only: 0003 0004 0005 0006 0021 0022 0023 0028 0031 0033 0034 0035 0041; the other
+# twelve are byte-identical copies of patches/ge-proton11-11-se3-p9/.
+# 0025 is kept over GE's post-series hotfix rtworkq-dont-hold-queues-section-during-system-queue-shutdown,
+# which the build tooling must skip.
+# The AAC parser change is outside this series: the pinned FFmpeg build module
+# patches/proposed/ffmpeg-enable-aac-parser.patch (--enable-parser=aac in Makefile.in), bound in the pin.
+ge-proton11-14-se4-p13/0001-winedmo-retain-bounded-network-and-origin-contract.patch
+ge-proton11-14-se4-p13/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch
+ge-proton11-14-se4-p13/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch
+ge-proton11-14-se4-p13/0004-winedmo-retain-codec-admission-and-format-validation.patch
+ge-proton11-14-se4-p13/0005-mfreadwrite-retain-reader-error-layout-and-origin-contract.patch
+ge-proton11-14-se4-p13/0006-mf-retain-session-lifecycle-and-demand-accounting.patch
+ge-proton11-14-se4-p13/0007-mf-retain-sar-flush-demand-and-marker-ownership.patch
+ge-proton11-14-se4-p13/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch
+ge-proton11-14-se4-p13/0009-mfmediaengine-retain-render-clock-frame-demand.patch
+ge-proton11-14-se4-p13/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch
+ge-proton11-14-se4-p13/0011-mfplat-retain-failed-async-result-status.patch
+ge-proton11-14-se4-p13/0013-mf-tests-retain-held-marker-context.patch
+ge-proton11-14-se4-p13/0021-mf-stop-clock-after-terminal-start-error.patch
+ge-proton11-14-se4-p13/0022-winedmo-defer-read-ahead-data-errors.patch
+ge-proton11-14-se4-p13/0023-winedmo-interrupt-stalled-read-on-seek.patch
+ge-proton11-14-se4-p13/0024-winedmo-adopt-ge-http-reconnect.patch
+ge-proton11-14-se4-p13/0025-rtworkq-shut-down-system-queues-without-holding-the-lock.patch
+ge-proton11-14-se4-p13/0026-winedmo-let-wm-reader-seek-read-while-flushing.patch
+ge-proton11-14-se4-p13/0027-winedmo-serialise-quartz-parser-seeks-and-rewind-on-restart.patch
+ge-proton11-14-se4-p13/0028-winedmo-activate-selected-streams-before-start.patch
+ge-proton11-14-se4-p13/0029-winedmo-default-raw-flac-bits-per-sample.patch
+ge-proton11-14-se4-p13/0030-winedmo-map-mpeg4-and-msmpeg4-fourcc-aliases.patch
+ge-proton11-14-se4-p13/0031-mfmediaengine-report-unplayable-topology-as-src-not-supported.patch
+ge-proton11-14-se4-p13/0032-winedmo-reconnect-every-direct-http-source-and-retry-5xx-at-open.patch
+ge-proton11-14-se4-p13/0033-winedmo-report-live-rtsp-end-as-network-error.patch
+ge-proton11-14-se4-p13/0034-winedmo-timestamp-multipart-mjpeg-by-arrival.patch
+ge-proton11-14-se4-p13/0035-winedmo-probe-audio-streams-missing-format.patch
+ge-proton11-14-se4-p13/0036-qasf-flush-every-stream-when-seeking.patch
+ge-proton11-14-se4-p13/0037-wmvcore-pace-async-delivery-from-the-start-position.patch
+ge-proton11-14-se4-p13/0038-mfplat-close-the-category-key-after-enumerating-transforms.patch
+ge-proton11-14-se4-p13/0041-winedmo-give-up-on-a-silent-http-server-sooner.patch
+ge-proton11-14-se4-p13/0042-winedmo-ignore-empty-input-samples.patch
+ge-proton11-14-se4-p13/0043-winedmo-decouple-the-descriptor-selection-from-active-streams.patch
+ge-proton11-14-se4-p13/0044-winedmo-continue-live-hls-timeline-across-discontinuities.patch
+ge-proton11-14-se4-p13/0046-mfmediaengine-never-call-the-application-with-the-engine-lock-held.patch
+ge-proton11-14-se4-p13/0048-mf-never-hold-the-audio-renderer-lock-across-audio-driver-calls.patch
+ge-proton11-14-se4-p13/0051-mfmediaengine-drop-notifications-of-a-replaced-source.patch
+ge-proton11-14-se4-p13/0060-mfmediaengine-a-failed-start-is-not-the-start-of-the-source.patch
+ge-proton11-14-se4-p13/0065-mf-start-a-stopped-session-on-a-stopped-presentation-clock.patch
+ge-proton11-14-se4-p13/0072-mf-mfmediaengine-name-the-presentation-of-the-session-events.patch
+ge-proton11-14-se4-p13/0082-mfmediaengine-do-not-seek-the-presentation-of-a-replaced-source.patch
+ge-proton11-14-se4-p13/0083-mfmediaengine-do-not-start-the-presentation-of-a-replaced-source.patch
+ge-proton11-14-se4-p13/0056-winedmo-deliver-hevc-parameter-sets-on-hls-init-changes.patch
+ge-proton11-14-se4-p13/0064-winedmo-wake-blocking-network-waits-when-a-source-shuts-down.patch
+ge-proton11-14-se4-p13/0067-winedmo-send-rtsp-teardown-when-a-source-is-closed.patch
+ge-proton11-14-se4-p13/0074-winedmo-hand-out-stream-format-blobs-allocated-with-cotaskmemalloc.patch
+ge-proton11-14-se4-p13/0071-mmdevapi-do-not-tear-down-the-sound-driver-at-process-exit.patch
+ge-proton11-14-se4-p13/0101-mf-start-the-audio-renderer-after-a-zero-rate-start.patch
+ge-proton11-14-se4-p13/0102-mfmediaengine-do-not-loop-a-source-that-ends-where-it-starts.patch
+ge-proton11-14-se4-p13/0103-mf-do-not-pre-fill-the-audio-renderer-at-zero-rate.patch
+ge-proton11-14-se4-p13/0104-mf-preroll-on-a-type-change-only-while-the-clock-runs.patch
+ge-proton11-14-se4-p13/0107b-winedmo-keep-reading-while-a-sample-request-waits-on-an-empty-stream.patch
+ge-proton11-14-se4-p13/0111b-winedmo-read-a-finite-source-to-its-end-while-a-stream-is-starved.patch
+ge-proton11-14-se4-p13/0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end.patch
+ge-proton11-14-se4-p13/0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close.patch
+ge-proton11-14-se4-p13/0109c-mciavi32-dont-resize-window-if-width-height-are-zero.patch

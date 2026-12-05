@@ -199,6 +199,37 @@ if [[ -n "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" ]]; then
     "$PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256" "$PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB" >>"$audit_tmp"
 fi
 
+# SE4-P9: the thread wake-fd companion applies after the secure-RTSP and HLS init-config ones (last but for the SE4-P13 exports
+# companion below, when pinned; its rtsp.c and
+# hls.c preimages are their postimages). Every file it touches is bound by a pinned postimage blob.
+if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+  wake_fd_patch="$(pinned_ge_wake_fd_patch)"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$wake_fd_patch"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --whitespace=error-all -- "$wake_fd_patch"
+  while IFS=$'\t' read -r wake_fd_path wake_fd_blob; do
+    [[ "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" hash-object --no-filters -- "$wake_fd_path")" == "$wake_fd_blob" ]] \
+      || pinned_ge_fail "FFmpeg wake-fd companion postimage of $wake_fd_path differs from the pin"
+    expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$wake_fd_path" | LC_ALL=C sort -u)"
+  done < <(pinned_ge_wake_fd_blob_entries)
+  printf 'wake_fd_patch_sha256\t%s\nwake_fd_blobs\t%s\n' \
+    "$PIN_FFMPEG_WAKE_FD_PATCH_SHA256" "$PIN_FFMPEG_WAKE_FD_BLOBS" >>"$audit_tmp"
+fi
+
+# SE4-P13 freeze (Q2): the read-only exports companion applies after the wake-fd one (its hls.c preimage is the wake-fd
+# postimage). Every file it touches is bound by a pinned postimage blob, which is that file's final blob.
+if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+  exports_patch="$(pinned_ge_ffmpeg_exports_patch)"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$exports_patch"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --whitespace=error-all -- "$exports_patch"
+  while IFS=$'\t' read -r exports_path exports_blob; do
+    [[ "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" hash-object --no-filters -- "$exports_path")" == "$exports_blob" ]] \
+      || pinned_ge_fail "FFmpeg exports companion postimage of $exports_path differs from the pin"
+    expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$exports_path" | LC_ALL=C sort -u)"
+  done < <(pinned_ge_ffmpeg_exports_blob_entries)
+  printf 'exports_patch_sha256\t%s\nexports_blobs\t%s\n' \
+    "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" "$PIN_FFMPEG_EXPORTS_BLOBS" >>"$audit_tmp"
+fi
+
 pinned_ge_git -C "$SOURCE_DIR/ffmpeg" diff --check
 [[ -z "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" \
     diff --name-only --cached --)" ]] \

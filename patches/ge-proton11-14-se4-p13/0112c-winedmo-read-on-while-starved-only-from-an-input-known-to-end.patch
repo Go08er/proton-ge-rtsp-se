@@ -1,0 +1,164 @@
+Subject: [SE4-P13] winedmo: read on while starved only from an input known to end
+
+The previous change lets a source read on to end of file, without the 64 MiB charged threshold, while a
+sample request waits on a stream with nothing queued, so that a track which ends early still gets its end of
+stream. It took a duration reported by the demuxer as the sign that end of file can be reached. A duration
+does not show that. A progressive MP4 served over HTTP without range support has a known size, but its
+duration is withheld because the source cannot seek, so it kept the threshold. A Matroska stream of unknown
+length can carry a duration in its header while it keeps being fed. A live fragmented MP4 gains duration as
+its fragments arrive. An ffconcat list is small and declares durations while its media is read separately.
+HLS takes its duration from the first playlist alone, while another variant or rendition can still continue,
+and an RTSP server can advertise a range that nothing enforces. A sized MPEG-TS sent whole without range
+support, on the other hand, has no duration at all and kept the threshold although it ends.
+
+Seen with the two MP4 files of the previous change, served over loopback HTTP with range support to a media
+engine player. With that change they played to their ends: the first at 90.5 s with 2,696 frames and the
+second at 200.5 s with 5,996, against 2,698 and 5,997 for unmodified GE-Proton11-14. Without it, video
+stopped at about 10.6 s and 10.7 s. A synthetic Matroska file read through a pipe by the system's ffprobe
+(FFmpeg 9.0.2, not the pinned n8.1) reported a duration of 8.021 s and no size.
+
+The change: the demuxer decides once, when it opens the input, whether reading on reaches end of file, and
+reports that beside the seekable flag as WINEDMO_DEMUXER_FLAG_FINITE. Only that flag lets a starved source
+read on, and no duration is needed or used. HLS qualifies when FFmpeg's hls demuxer reports that every
+playlist that can be played, in any variant or rendition, has its end tag. Otherwise only a container that
+takes every packet from its own input qualifies (MP4/MOV, Matroska/WebM, MPEG-TS, MPEG-PS, AVI, ASF, FLV and
+Ogg), and only by that input's whole size. A Wine byte stream, or a transcoded copy of one, has the byte
+extent it reports, and reads stop there. A progressive HTTP response qualifies by the size FFmpeg's HTTP
+reader exports when the response's own framing states it: the Content-Length of a 200, including one sent
+whole because the server does not support ranges, or the consistent Content-Range total of a 206, also
+without a Content-Length. A chunked response, a 200 without a Content-Length, an unclear or contradictory
+response, and the sizes live servers send as placeholders or sentinels export none. Both values come from an
+FFmpeg companion change that only exports them; without it no HTTP or HLS input qualifies.
+
+Everything else keeps the threshold: ffconcat and other indirect formats, RTSP whatever range it advertises,
+RTP described by SDP, unsized or uncertain responses and unfinished playlists. There a starved source still
+stops before a read once its queued payload plus 256 bytes per queued packet reach 64 MiB across its active
+streams, and the crossing read can add one packet. While starved, a source with the flag reads on to its end
+as unmodified GE does; that ends the input, but it does not bound the queue byte for byte by the input's
+size, since queued packets carry overhead and bitstream filters can add data. A plausible but false size is
+trusted as stated. The duration and seekability the source reports to Media Foundation are unchanged, also
+for a response without range support. The buffering timer's comment no longer says that the threshold always
+stops the reader. The allocation handling of the previous change is untouched.
+
+---
+diff --git a/include/wine/winedmo.h b/include/wine/winedmo.h
+--- a/include/wine/winedmo.h
++++ b/include/wine/winedmo.h
+@@ -46,6 +46,8 @@
+ struct wine_mf_presentation_origin;
+ 
+ #define WINEDMO_DEMUXER_FLAG_SEEKABLE 0x00000001
++/* Reading on is known to reach end of file: a self-contained file, a sized progressive response, a finished playlist. */
++#define WINEDMO_DEMUXER_FLAG_FINITE   0x00000002
+ 
+ /* Flags for winedmo_transform_push_input */
+ #define WINEDMO_SAMPLE_FLAG_SYNC_POINT      0x01
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -100,6 +100,7 @@
+     struct wine_mf_presentation_origin origin;
+     BOOL direct_url;
+     BOOL nonseekable;
++    BOOL finite_input; /* WINEDMO_DEMUXER_FLAG_FINITE, decided at open, see demuxer_input_is_finite() */
+     BOOL live_rtsp;
+     BOOL wallclock_timestamps;
+     INT64 wallclock_base;
+@@ -1306,6 +1307,34 @@
+     }
+ }
+ 
++/* Whether reading on is known to reach end of file, so that a stream which ends early still gets its end of stream there.
++ * - HLS: when every playlist that can be played, in any variant or rendition, has its end tag, as FFmpeg's hls demuxer
++ *   exports it (all_playlists_finished). A manifest's size is not its media's.
++ * - Otherwise only a container that takes every packet from its own input, and only by that input's whole size:
++ *   - the Wine byte stream (or a transcoded copy) reports its byte extent, and reads stop at it;
++ *   - a progressive HTTP response, by the size FFmpeg's HTTP reader exports when the response's framing states it
++ *     (resource_size): the Content-Length of a 200, or the consistent Content-Range total of a 206. A chunked,
++ *     close-delimited, unclear or contradictory response, and the sizes live servers send as placeholders, have none.
++ *   No duration is needed or used; a size is trusted as stated.
++ * - Indirect formats (ffconcat, SDP, RTSP and the like) and any other container do not qualify. */
++static BOOL demuxer_input_is_finite( const struct demuxer *demuxer )
++{
++    static const char *const self_contained[] =
++    {
++        "mov,mp4,m4a,3gp,3g2,mj2", "matroska,webm", "mpegts", "mpeg", "avi", "asf", "flv", "ogg",
++    };
++    AVFormatContext *ctx = demuxer->ctx;
++    int64_t value = 0;
++    unsigned int i;
++
++    if (!strcmp( ctx->iformat->name, "hls" ))
++        return av_opt_get_int( ctx, "all_playlists_finished", AV_OPT_SEARCH_CHILDREN, &value ) >= 0 && value == 1;
++    for (i = 0; i < ARRAY_SIZE(self_contained); i++) if (!strcmp( ctx->iformat->name, self_contained[i] )) break;
++    if (i == ARRAY_SIZE(self_contained) || !ctx->pb) return FALSE;
++    if (!demuxer->direct_url) return avio_size( ctx->pb ) > 0;
++    return av_opt_get_int( ctx->pb, "resource_size", AV_OPT_SEARCH_CHILDREN, &value ) >= 0 && value > 0;
++}
++
+ NTSTATUS demuxer_create( void *arg )
+ {
+     struct demuxer_create_params *params = arg;
+@@ -1513,6 +1542,8 @@
+     }
+     if (demuxer->nonseekable) params->duration = AV_NOPTS_VALUE;
+     demuxer->duration = params->duration;
++    demuxer->finite_input = demuxer_input_is_finite( demuxer );
++    TRACE( "media-input=%s\n", demuxer->finite_input ? "finite" : "bounded" );
+     /* MF positions and samples share a zero-based HLS presentation timeline. */
+     if (demuxer->ctx->start_time != AV_NOPTS_VALUE &&
+         strstr( format->name, "hls" ))
+@@ -1654,6 +1685,7 @@
+ 
+     if (!demuxer || !demuxer->ctx) return STATUS_INVALID_HANDLE;
+     params->flags = demuxer_is_seekable( demuxer ) ? WINEDMO_DEMUXER_FLAG_SEEKABLE : 0;
++    if (demuxer->finite_input) params->flags |= WINEDMO_DEMUXER_FLAG_FINITE;
+     params->origin = demuxer->origin;
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -405,6 +405,7 @@
+     UINT64 duration;
+     bool has_duration;
+     bool seekable;
++    bool finite_input; /* WINEDMO_DEMUXER_FLAG_FINITE: reading on reaches end of file */
+     struct wine_mf_presentation_origin origin;
+ 
+     struct winedmo_demuxer demuxer;
+@@ -585,7 +586,8 @@
+     }
+     if (source->buffering)
+     {
+-        /* The same byte threshold that stops the reader, so a hold cannot outlast it. */
++        /* The byte threshold that stops the reader, so a hold cannot outlast that stop. A starved reader on a
++         * finite input does not stop there but reads on; the release lets the queued data be consumed meanwhile. */
+         if (ready || packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS
+                 || media_source_charged_bytes(bytes, packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)
+         {
+@@ -738,11 +740,12 @@
+     }
+ 
+     /* A request waiting on an empty stream can only be answered by reading on,
+-     * so the packet count does not stop the reader then. A source with a known
+-     * duration reads on to its end, so that a track which ended early gets its
+-     * end of stream; any other source keeps the byte threshold. */
++     * so the packet count does not stop the reader then. A source whose demuxer
++     * knows that reading on reaches end of file reads on to it, so that a track
++     * which ended early gets its end of stream; any other source keeps the byte
++     * threshold. */
+     return !any_active || (!starved && queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS)
+-            || ((!starved || !source->has_duration)
++            || ((!starved || !source->finite_input)
+             && media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)
+             || ((!source->live_enabled || source->rate != 1.0f) && primed && any_full && (!source->read_ahead || !duration_known)
+             && !InterlockedCompareExchange(&source->buffering, 0, 0))
+@@ -3210,6 +3213,7 @@
+     }
+     if (!(status = winedmo_demuxer_get_flags(object->demuxer, &demuxer_flags)))
+         object->seekable = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_SEEKABLE);
++    object->finite_input = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_FINITE);
+     winedmo_demuxer_get_origin(object->demuxer, &object->origin);
+ 
+     if (duration > 0)

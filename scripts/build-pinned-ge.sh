@@ -240,7 +240,7 @@ FFMPEG_SECURITY_PATCH_SERIES="$ROOT_DIR/patches/ffmpeg-security/series"
 FFMPEG_CRYPTO_BUILD_PATCH_ROOT="$ROOT_DIR/patches/ffmpeg-build"
 FFMPEG_CRYPTO_BUILD_PATCH_SERIES="$(pinned_ge_ffmpeg_crypto_build_series)"
 # Selected by the pin's launcher policy; empty for the unmodified upstream launcher.
-PROTON_LAUNCHER_PATCH="$(pinned_ge_launcher_patch_file)"
+PROTON_LAUNCHER_PATCHES="$(pinned_ge_launcher_patch_files)"
 INVOCATION_FILE="$STATE_DIR/build-invocation.tsv"
 CONFIGURE_STATE="$STATE_DIR/configure-state.tsv"
 
@@ -355,9 +355,8 @@ require_state protonfixes_repo_state_sha256 \
 # Dual DXVK: the exported legacy tree is outside the root state digest (it is in
 # .git/info/exclude), so it is re-hashed here against the pin and the state.
 pinned_ge_require_dxvk_legacy_state "$SOURCE_DIR" "$STATE_FILE"
-if [[ -n "$PROTON_LAUNCHER_PATCH" ]]; then
-  pinned_ge_git -C "$SOURCE_DIR" apply --check --reverse -- \
-    "$PROTON_LAUNCHER_PATCH"
+if [[ -n "$PROTON_LAUNCHER_PATCHES" ]]; then
+  pinned_ge_require_launcher_patches_reversible "$SOURCE_DIR"
 else
   pinned_ge_require_upstream_launcher "$SOURCE_DIR" "$SOURCE_DIR/proton"
 fi
@@ -613,7 +612,11 @@ write_build_invocation() {
         "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB"
     fi
     printf 'rtsp_hook_order\tafter-ge-video-rework-before-autoreconf\n'
+    if [[ -z "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256:-}" ]]; then
     printf 'final_diff_check_baseline_match\tpassed\n'
+    else
+      printf 'final_diff_check_baseline_match\tpinned-final\n'   # SE4-P13: the pinned final Wine diff-check (option A)
+    fi
     printf 'final_winegstreamer_external_references\t0\n'
     printf 'without_nvidia_libs\t%s\n' "$PIN_WITHOUT_NVIDIA_LIBS"
     printf 'without_vklayers\t%s\n' "$PIN_WITHOUT_VKLAYERS"
@@ -776,6 +779,12 @@ seed_nvml_build_contrib() {
   done
 }
 
+# SE4-P13 (D8): GE-Proton11-14 builds piper-phonemize (gitlink 5ecbb9b5) as its own rules-source/rules-cmake package, and piper
+# uses it through -DPIPER_PHONEMIZE_DIR instead of downloading pic.zip. Unset = the earlier layout (piper's nested download).
+piper_phonemize_package_layout() {
+  [[ "${PIN_PIPER_BUILD_LAYOUT:-}" == phonemize-package ]]
+}
+
 piper_build_contrib_is_declared() {
   local entries_text entry path _mode _size _sha
   local -a entries
@@ -806,6 +815,10 @@ require_declared_piper_build_inputs() {
     "${prefix}piper-phonemize/espeak-ng/0f65aa301e0d6bae5e172cc74197d32a6182200f.zip"
     "${prefix}piper-phonemize/espeak-ng/sonic/fbf75c3d6d846bad3bb3d456cbc5d07d9fd8c104.zip"
   )
+  if piper_phonemize_package_layout; then
+    # SE4-P13 (D8): the package is a GE submodule, so its source archive is no build input
+    expected_paths=("${expected_paths[@]:0:2}" "${expected_paths[@]:3}")
+  fi
   for expected in "${expected_paths[@]}"; do
     expected_map["$expected"]=1
   done
@@ -886,18 +899,24 @@ rewrite_piper_top_level_downloads() {
     "$object_root/s/src/spdlog_external-stamp/download-spdlog_external.cmake" \
     "https://github.com/gabime/spdlog/archive/refs/tags/v1.12.0.zip" \
     "contrib/piper/downloads/spdlog/v1.12.0.zip" || return 1
+  piper_phonemize_package_layout && return 0   # SE4-P13 (D8): piper does not download piper-phonemize there
   rewrite_generated_download_url \
     "$object_root/p/src/piper_phonemize_external-stamp/download-piper_phonemize_external.cmake" \
     "https://github.com/shaunren/piper-phonemize/archive/refs/heads/pic.zip" \
     "contrib/piper/downloads/piper-phonemize/pic.zip" || return 1
 }
 
+# The optional argument is the object directory that holds the extraction (default: piper's, the earlier layout; SE4-P13 (D8):
+# obj-piper-phonemize-x86_64 for the package layout).
 extract_verified_sonic_source() {
   local archive_path="contrib/piper/downloads/piper-phonemize/espeak-ng/sonic/fbf75c3d6d846bad3bb3d456cbc5d07d9fd8c104.zip"
-  local destination="$BUILD_DIR/obj-piper-x86_64/pinned-contrib/sonic-source"
+  local object_name="${1:-obj-piper-x86_64}"
+  local destination="$BUILD_DIR/$object_name/pinned-contrib/sonic-source"
 
   manifest_build_input_record "$archive_path" >/dev/null || return 1
-  python3 - "$SOURCE_DIR/$archive_path" "$destination" "$BUILD_DIR" <<'PY' \
+  [[ "$object_name" == obj-piper-x86_64 || "$object_name" == obj-piper-phonemize-x86_64 ]] \
+    || pinned_ge_fail "unsupported Sonic extraction directory: $object_name" || return 1
+  python3 - "$SOURCE_DIR/$archive_path" "$destination" "$BUILD_DIR" "$object_name" <<'PY' \
     || return 1
 from pathlib import Path, PurePosixPath
 import hashlib
@@ -911,7 +930,8 @@ import zipfile
 archive = Path(sys.argv[1])
 destination = Path(sys.argv[2])
 build_root = Path(sys.argv[3]).resolve()
-if destination.parent.resolve() != (build_root / "obj-piper-x86_64" / "pinned-contrib").resolve():
+object_name = sys.argv[4] if len(sys.argv) > 4 else "obj-piper-x86_64"
+if destination.parent.resolve() != (build_root / object_name / "pinned-contrib").resolve():
     raise SystemExit("Sonic extraction destination escaped its fixed build-only directory")
 
 with zipfile.ZipFile(archive) as zipped:
@@ -1040,6 +1060,176 @@ if text != original:
 PY
 }
 
+# SE4-P13 (D8): the offline inputs of GE-Proton11-14's piper-phonemize package, staged before any make runs:
+#  - ONNX Runtime at the package build directory's download/ (its CMakeLists skips the download when the file exists, and
+#    extracts it into the source copy's lib/, which GE's own SOURCE_ARGS exclusion keeps);
+#  - Sonic extracted from its verified archive;
+#  - the package's CMakeLists.txt with the espeak-ng archive as a local file URL and the Sonic source override (the same
+#    transformation as the earlier layout's), written into the rsynced source copy src-piper-phonemize. The make command line
+#    gives PIPER_PHONEMIZE_SOURCE_ARGS an exclude file (GE's lib/**/* plus /CMakeLists.txt), so rules-source's rsync --delete and
+#    its parse-time dirtiness check leave that one file in place, as the NVML header exclusions do.
+# SE4-P13 (P1 run 4, VC1 option A): GE-Proton11-14's PIPER_DEPENDS makes piper re-run its CMake configure on every make, which
+# regenerates the fmt/spdlog download scripts from its CMakeLists.txt. So the package layout stages piper's CMakeLists.txt with
+# the two ExternalProject URLs pointing at the verified contrib archives (versions asserted, each anchor replaced exactly once; an
+# existing copy must equal the transformation) in the rsynced copy src-piper, kept by PIPER_SOURCE_ARGS' exclude file.
+stage_piper_package_cmakelists() {
+  local source_copy="$BUILD_DIR/src-piper"
+  local excludes="$BUILD_DIR/$PIPER_SOURCE_EXCLUDES_NAME"
+  local origin="$SOURCE_DIR/piper/CMakeLists.txt"
+  local cmake_file="$source_copy/CMakeLists.txt"
+  local fmt_path="contrib/piper/downloads/fmt/10.0.0.zip"
+  local spdlog_path="contrib/piper/downloads/spdlog/v1.12.0.zip"
+
+  [[ -f "$origin" && ! -L "$origin" ]] \
+    || pinned_ge_fail "piper submodule CMakeLists is absent or unsafe" || return 1
+  manifest_build_input_record "$fmt_path" >/dev/null || return 1
+  manifest_build_input_record "$spdlog_path" >/dev/null || return 1
+  [[ ! -L "$excludes" ]] || pinned_ge_fail "refusing a symlinked piper exclude file" || return 1
+  printf '%s\n' '/CMakeLists.txt' >"$excludes.new" || return 1
+  if [[ -e "$excludes" ]]; then
+    cmp -s "$excludes.new" "$excludes" \
+      || pinned_ge_fail "existing piper exclude file differs" || return 1
+    rm -f -- "$excludes.new"
+  else
+    mv -- "$excludes.new" "$excludes"
+  fi
+  pinned_ge_require_directory_or_absent "piper source copy" "$source_copy" || return 1
+  [[ ! -L "$cmake_file" ]] || pinned_ge_fail "refusing a symlinked piper CMakeLists copy" || return 1
+  mkdir -p -- "$source_copy" || return 1
+  python3 - "$origin" "$cmake_file" "file://$SOURCE_DIR/$fmt_path" "file://$SOURCE_DIR/$spdlog_path" <<'PY'
+from pathlib import Path
+import os
+import sys
+import tempfile
+
+origin, path = Path(sys.argv[1]), Path(sys.argv[2])
+fmt_url, spdlog_url = sys.argv[3], sys.argv[4]
+text = origin.read_text()
+pairs = (
+    ('  set(FMT_VERSION "10.0.0")\n', None),
+    ('  set(SPDLOG_VERSION "1.12.0")\n', None),
+    ('    URL "https://github.com/fmtlib/fmt/archive/refs/tags/${FMT_VERSION}.zip"\n', '    URL "%s"\n' % fmt_url),
+    ('    URL "https://github.com/gabime/spdlog/archive/refs/tags/v${SPDLOG_VERSION}.zip"\n', '    URL "%s"\n' % spdlog_url),
+)
+for anchor, _ in pairs:
+    if text.count(anchor) != 1:
+        raise SystemExit(f"{origin}: piper CMakeLists anchor is not exact: {anchor.strip()}")
+for anchor, new in pairs:
+    if new is not None:
+        text = text.replace(anchor, new, 1)
+if path.exists():
+    if path.read_text() != text:
+        raise SystemExit(f"{path}: existing piper CMakeLists differs from the pinned transformation")
+    raise SystemExit(0)
+fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+os.close(fd)
+try:
+    Path(temporary).write_text(text)
+    os.chmod(temporary, origin.stat().st_mode & 0o777)
+    os.replace(temporary, path)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
+# SE4-P13 (VC1 option A): after any piper configure, fmt and spdlog must come from the local archives. With a local file:// URL,
+# CMake's ExternalProject records the archive path itself (<name>-urlinfo.txt: url(s)=<path>) and extracts it directly
+# (verify + extract scripts, no download script); P1 run 5 showed it. So the record must name exactly the local archive and no
+# download script may exist.
+require_local_piper_top_level_downloads() {
+  local object_root="$BUILD_DIR/obj-piper-x86_64" stamp name archive info pair
+  local -a pairs=(
+    "f/src/fmt_external-stamp fmt_external contrib/piper/downloads/fmt/10.0.0.zip"
+    "s/src/spdlog_external-stamp spdlog_external contrib/piper/downloads/spdlog/v1.12.0.zip"
+  )
+  for pair in "${pairs[@]}"; do
+    read -r stamp name archive <<<"$pair"
+    info="$object_root/$stamp/$name-urlinfo.txt"
+    [[ -f "$info" && ! -L "$info" ]] \
+      || pinned_ge_fail "Piper ExternalProject record is absent or unsafe: $info" || return 1
+    [[ "$(grep -c '^url(s)=' "$info")" == 1 && "$(grep -cxF -- "url(s)=$SOURCE_DIR/$archive" "$info")" == 1 \
+        && ! -e "$object_root/$stamp/download-$name.cmake" ]] \
+      || pinned_ge_fail "Piper's $name does not come from the local archive $archive" || return 1
+  done
+}
+
+PIPER_PHONEMIZE_SOURCE_EXCLUDES_NAME=.pinned-piper-phonemize-source-excludes
+PIPER_SOURCE_EXCLUDES_NAME=.pinned-piper-source-excludes
+
+stage_piper_phonemize_package_inputs() {
+  local object_root="$BUILD_DIR/obj-piper-phonemize-x86_64"
+  local source_copy="$BUILD_DIR/src-piper-phonemize"
+  local excludes="$BUILD_DIR/$PIPER_PHONEMIZE_SOURCE_EXCLUDES_NAME"
+  local onnx_path="contrib/piper/downloads/piper-phonemize/onnxruntime/onnxruntime-linux-x64-1.14.1.tgz"
+  local espeak_path="contrib/piper/downloads/piper-phonemize/espeak-ng/0f65aa301e0d6bae5e172cc74197d32a6182200f.zip"
+  local origin="$SOURCE_DIR/piper-phonemize/CMakeLists.txt"
+  local cmake_file="$source_copy/CMakeLists.txt"
+  local sonic_source espeak_url sonic_argument
+
+  require_declared_piper_build_inputs || return 1
+  [[ -f "$origin" && ! -L "$origin" ]] \
+    || pinned_ge_fail "piper-phonemize submodule CMakeLists is absent or unsafe" || return 1
+  [[ ! -L "$excludes" ]] || pinned_ge_fail "refusing a symlinked piper-phonemize exclude file" || return 1
+  printf '%s\n' 'lib/**/*' '/CMakeLists.txt' >"$excludes.new" || return 1
+  if [[ -e "$excludes" ]]; then
+    cmp -s "$excludes.new" "$excludes" \
+      || pinned_ge_fail "existing piper-phonemize exclude file differs" || return 1
+    rm -f -- "$excludes.new"
+  else
+    mv -- "$excludes.new" "$excludes"
+  fi
+  stage_manifest_build_input \
+    "$onnx_path" "$object_root/download/onnxruntime-linux-x64-1.14.1.tgz" \
+    0644 "Piper ONNX Runtime input" || return 1
+  sonic_source="$(extract_verified_sonic_source obj-piper-phonemize-x86_64)" || return 1
+  manifest_build_input_record "$espeak_path" >/dev/null || return 1
+  espeak_url="file://$SOURCE_DIR/$espeak_path"
+  sonic_argument="        CMAKE_ARGS -DFETCHCONTENT_SOURCE_DIR_SONIC-GIT:PATH=$sonic_source"
+  pinned_ge_require_directory_or_absent "piper-phonemize source copy" "$source_copy" || return 1
+  [[ ! -L "$cmake_file" ]] || pinned_ge_fail "refusing a symlinked piper-phonemize CMakeLists copy" || return 1
+  mkdir -p -- "$source_copy" || return 1
+  python3 - "$origin" "$cmake_file" "$espeak_url" "$sonic_argument" <<'PY'
+from pathlib import Path
+import os
+import sys
+import tempfile
+
+origin, path = Path(sys.argv[1]), Path(sys.argv[2])
+local_url, sonic_argument = sys.argv[3], sys.argv[4]
+upstream_url = (
+    "https://github.com/rhasspy/espeak-ng/archive/"
+    "0f65aa301e0d6bae5e172cc74197d32a6182200f.zip"
+)
+anchor = "        CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:PATH=${ESPEAK_NG_DIR}"
+text = origin.read_text()
+if text.count(upstream_url) != 1 or text.count(local_url) != 0:
+    raise SystemExit(f"{origin}: espeak URL is not exactly once upstream")
+if text.count(anchor) != 1 or text.count(sonic_argument) != 0:
+    raise SystemExit(f"{origin}: espeak CMAKE_ARGS anchor is not exact")
+text = text.replace(upstream_url, local_url).replace(anchor, f"{anchor}\n{sonic_argument}")
+if path.exists():
+    if path.read_text() != text:
+        raise SystemExit(f"{path}: existing piper-phonemize CMakeLists differs from the pinned transformation")
+    raise SystemExit(0)
+fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+os.close(fd)
+try:
+    Path(temporary).write_text(text)
+    os.chmod(temporary, origin.stat().st_mode & 0o777)
+    os.replace(temporary, path)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
 if [[ "$RESUME" == 1 ]]; then
   [[ -f "$INVOCATION_FILE" && ! -L "$INVOCATION_FILE" ]] \
     || pinned_ge_fail "resume requires the original build invocation"
@@ -1084,6 +1274,11 @@ run_build() {
 
   seed_protonfixes_build_contrib
   seed_nvml_build_contrib
+  if piper_phonemize_package_layout && piper_build_contrib_is_declared; then
+    printf 'Staging the pinned piper-phonemize package inputs offline.\n'
+    stage_piper_phonemize_package_inputs
+    stage_piper_package_cmakelists
+  fi
 
   [[ ! -L "$host_shell_makefile" ]] \
     || pinned_ge_fail "refusing symlinked host-shell make fragment"
@@ -1128,13 +1323,22 @@ run_build() {
       "NVML_DLL_SOURCE_ARGS=--exclude=/src/nvml_610.43.02.h"
     )
   fi
+  if piper_phonemize_package_layout; then
+    make_args+=("PIPER_PHONEMIZE_SOURCE_ARGS=--exclude-from=$BUILD_DIR/$PIPER_PHONEMIZE_SOURCE_EXCLUDES_NAME")
+    make_args+=("PIPER_SOURCE_ARGS=--exclude-from=$BUILD_DIR/$PIPER_SOURCE_EXCLUDES_NAME")
+  fi
   if [[ "$RESUME" == 1 ]]; then
     printf 'Reconciling component sources in a dedicated Make process.\n'
     make "${make_args[@]}" pinned-resume-all-source
     pinned_ge_require_resume_source_barrier "$SOURCE_DIR" "$BUILD_DIR"
     printf 'Source barrier passed; starting redist in a fresh Make process.\n'
   fi
-  if piper_build_contrib_is_declared; then
+  if piper_build_contrib_is_declared && piper_phonemize_package_layout; then
+    # SE4-P13 (D8): configuring piper builds the piper-phonemize package first (PIPER_DEPENDS), from the inputs staged above
+    printf 'Configuring Piper build files in the offline build container.\n'
+    make "${make_args[@]}" pinned-piper-x86_64-configure
+    require_local_piper_top_level_downloads   # option A: staged local URLs, no rewrite (piper re-configures on every make)
+  elif piper_build_contrib_is_declared; then
     printf 'Configuring Piper build files in the offline build container.\n'
     make "${make_args[@]}" pinned-piper-x86_64-configure
     rewrite_piper_top_level_downloads
@@ -1231,6 +1435,12 @@ write_artifact_provenance() {
     fi
     if [[ -n "${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" ]]; then
       printf 'FFmpeg HLS-init-config companion SHA-256: %s\n' "$PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256"
+    fi
+    if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
+      printf 'FFmpeg wake-fd companion SHA-256: %s\n' "$PIN_FFMPEG_WAKE_FD_PATCH_SHA256"
+    fi
+    if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+      printf 'FFmpeg exports companion SHA-256: %s\n' "$PIN_FFMPEG_EXPORTS_PATCH_SHA256"
     fi
     if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
       printf 'GE patches skipped by the pin (path:SHA-256): %s\n' "$PIN_GE_SKIP_PATCHES"

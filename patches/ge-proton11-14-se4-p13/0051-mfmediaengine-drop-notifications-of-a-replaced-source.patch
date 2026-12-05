@@ -1,0 +1,280 @@
+Subject: [SE4-P13] mfmediaengine: do not deliver notifications of a replaced source
+
+An application that replaces the source from inside a handler still received
+notifications of the source it had just replaced. The notifications of one
+load are raised together, for example LOADEDDATA and CANPLAY, and a handler
+for the first one that calls SetSource() runs before the second is
+delivered. The second one had been raised for the old source, was already
+in the batch the delivering thread had taken, and was delivered after
+SetSource() returned: the application saw CANPLAY for a source that had not
+opened yet, and FIRSTFRAMEREADY of the old frame sink, which has no check
+of its own, followed it. A player that starts playing or reads the video
+size on CANPLAY then acts on a source that is not there.
+
+Every notification now records the source generation it was raised for, and
+the delivering thread drops a source-specific notification whose generation
+is no longer the engine's when its turn comes, which also covers a source
+replaced by another thread meanwhile. The source-specific notifications are
+the ones that describe the loaded source: LOADSTART, DURATIONCHANGE,
+LOADEDMETADATA, LOADEDDATA, CANPLAY, CANPLAYTHROUGH, FORMATCHANGE,
+FIRSTFRAMEREADY, BUFFERINGSTARTED, BUFFERINGENDED, WAITING, PLAYING, ENDED
+and ERROR. What the application asked for (PLAY, PAUSE, SEEKING, SEEKED,
+TIMEUPDATE, VOLUMECHANGE, RATECHANGE) and PURGEQUEUEDEVENTS are delivered
+whatever happened to the source, as before. The generation is mirrored in an
+interlocked field, because delivery runs without the engine lock.
+
+Stamping a notification when it is raised is not enough for the
+callbacks that report on a source from the outside, because the source they
+report on has to be identified from what they were called with, not from the
+engine's state when they run. SetSource() leaves the old presentation in
+place until the new one is installed, and a callback of the old source that
+runs after that sees the new source's generation:
+
+ - The frame sink puts itself into its FIRSTFRAMEREADY notification, and the
+   engine raises it only when that sink is the one of the presentation it
+   has installed for the current source. A first frame of the old sink that
+   is delivered after the new presentation was installed is dropped.
+ - The engine records the ID of the topology it sets on the session, and
+   handles MESessionTopologyStatus(READY) only when the topology in the
+   event is that one. The ready event of the old source's topology no longer
+   sets the ready state of the new source, nor raises LOADEDMETADATA,
+   LOADEDDATA and CANPLAY for it.
+
+Both are decided under the engine lock before anything is changed.
+
+Order, per-thread delivery, the hand-off and the rule that no application
+code runs with the engine lock held are unchanged. The delivery filter
+leaves SEEKED and TIMEUPDATE alone, as it does the other notifications of
+what the application asked for.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -163,6 +163,7 @@ struct media_engine_event
+     DWORD param2;
+     DWORD thread_id;    /* the thread that raised it, which delivers it */
+     BOOL handed_off;    /* its thread could not deliver it, any deliverer may */
++    UINT64 generation;  /* source_generation when it was raised */
+ };
+ 
+ enum media_engine_diag
+@@ -225,6 +226,9 @@ struct media_engine
+         IMFMediaSource *source;
+         IMFPresentationDescriptor *pd;
+         UINT64 topology_request;
++        /* ID of the topology this presentation set on the session, 0 if none. The session reports the topology
++         * a MESessionTopologyStatus event is about, and its ID is the one thing the resolved copy shares. */
++        TOPOID topology_id;
+         /* Pending MediaSession start state; always VT_EMPTY or VT_I8. */
+         PROPVARIANT start_position;
+         struct video_frame_sink *frame_sink;
+@@ -268,6 +272,7 @@ struct media_engine
+     const char *volatile lock_site;
+     volatile DWORD lock_tid;
+     volatile LONGLONG delivery_since;   /* when the callback now running started, 0 if none; interlocked */
++    volatile LONGLONG notify_generation;    /* source_generation, for delivery without cs; interlocked */
+     volatile LONGLONG lock_since;   /* read with an interlocked operation, 32-bit targets tear 64-bit reads */
+     /* Notifications raised but not yet delivered, see media_engine_unlock(). Protected by cs. */
+     struct
+@@ -410,6 +415,41 @@ static void media_engine_check_app_call(struct media_engine *engine, const char
+         ERR("%s is about to be called with the engine lock held.\n", what);
+ }
+ 
++/* Notifications that describe the loaded source: its loading and readiness, its first frame and its buffering.
++ * One raised for a source the application has since replaced (by SetSource() from a handler, or from another
++ * thread) must not be delivered: the application would take it for the new source. The others describe
++ * what the application asked for (PLAY, PAUSE, SEEKING, SEEKED, TIMEUPDATE, VOLUMECHANGE, RATECHANGE) or the
++ * queue itself (PURGEQUEUEDEVENTS), and are delivered whatever happened to the source. */
++static BOOL media_engine_event_is_source_specific(MF_MEDIA_ENGINE_EVENT event)
++{
++    switch (event)
++    {
++        case MF_MEDIA_ENGINE_EVENT_LOADSTART:
++        case MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE:
++        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
++        case MF_MEDIA_ENGINE_EVENT_LOADEDDATA:
++        case MF_MEDIA_ENGINE_EVENT_CANPLAY:
++        case MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH:
++        case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
++        case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
++        case MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED:
++        case MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED:
++        case MF_MEDIA_ENGINE_EVENT_WAITING:
++        case MF_MEDIA_ENGINE_EVENT_PLAYING:
++        case MF_MEDIA_ENGINE_EVENT_ENDED:
++        case MF_MEDIA_ENGINE_EVENT_ERROR:
++            return TRUE;
++        default:
++            return FALSE;
++    }
++}
++
++static BOOL media_engine_event_is_stale(struct media_engine *engine, const struct media_engine_event *event)
++{
++    return media_engine_event_is_source_specific(event->event)
++            && event->generation != (UINT64)InterlockedCompareExchange64(&engine->notify_generation, 0, 0);
++}
++
+ static void media_engine_deliver_event(struct media_engine *engine, const struct media_engine_event *event)
+ {
+     ULONGLONG start, elapsed;
+@@ -574,6 +614,12 @@ static void media_engine_unlock(struct media_engine *engine)
+                 /* Shutdown drops what has not started. */
+                 if (InterlockedCompareExchange(&engine->outbox.closed, 0, 0))
+                     break;
++                /* A handler earlier in this batch, or another thread, may have replaced the source. */
++                if (media_engine_event_is_stale(engine, &batch[i]))
++                {
++                    TRACE("Dropping notification %u of a replaced source.\n", batch[i].event);
++                    continue;
++                }
+                 media_engine_deliver_event(engine, &batch[i]);
+             }
+             free(batch);
+@@ -629,6 +675,7 @@ static void media_engine_notify(struct media_engine *engine, MF_MEDIA_ENGINE_EVE
+     entry->param2 = param2;
+     entry->thread_id = GetCurrentThreadId();
+     entry->handed_off = FALSE;
++    entry->generation = engine->source_generation;
+ }
+ 
+ /* Delivers what has been raised so far, with the lock dropped, and takes the lock again. The caller must
+@@ -1560,14 +1607,36 @@ buffering_done:
+         }
+         case MESessionTopologyStatus:
+         {
++            PROPVARIANT value = {.vt = VT_EMPTY};
+             UINT32 topo_status = 0;
++            TOPOID topology_id = 0;
++            IMFTopology *topology;
+             UINT64 generation;
+ 
+             IMFMediaEvent_GetUINT32(event, &MF_EVENT_TOPOLOGY_STATUS, &topo_status);
+             if (topo_status != MF_TOPOSTATUS_READY)
+                 break;
+ 
++            /* The value is the topology the event is about, which is not necessarily the current source's. */
++            if (SUCCEEDED(IMFMediaEvent_GetValue(event, &value)) && value.vt == VT_UNKNOWN && value.punkVal
++                    && SUCCEEDED(IUnknown_QueryInterface(value.punkVal, &IID_IMFTopology, (void **)&topology)))
++            {
++                IMFTopology_GetTopologyID(topology, &topology_id);
++                IMFTopology_Release(topology);
++            }
++            PropVariantClear(&value);
++
+             media_engine_lock_wq(engine, "session_events_Invoke:MESessionTopologyStatus");
++            /* Nothing is changed for a topology of a source that has been replaced: SetSource() leaves the old
++             * presentation in place until the new one is installed, and once it is, the old topology's event
++             * would otherwise be taken for the new source's. */
++            if (!topology_id || topology_id != engine->presentation.topology_id
++                    || !media_engine_source_is_current(engine, engine->presentation.generation))
++            {
++                TRACE("Ignoring ready topology %s of a replaced source.\n", wine_dbgstr_longlong(topology_id));
++                media_engine_unlock(engine);
++                break;
++            }
+             generation = engine->source_generation;
+ 
+             media_engine_apply_volume(engine);
+@@ -1877,6 +1946,10 @@ static HRESULT WINAPI media_engine_sink_events_Invoke(IMFAsyncCallback *iface, I
+ {
+     struct media_engine *engine = impl_from_sink_events_IMFAsyncCallback(iface);
+     MF_MEDIA_ENGINE_EVENT event = IMFAsyncResult_GetStatus(result);
++    IUnknown *producer = NULL;
++
++    /* The frame sink that raised the event; see video_frame_sink_notify(). */
++    IMFAsyncResult_GetObject(result, &producer);
+ 
+     media_engine_lock_wq(engine, __func__);
+ 
+@@ -1886,13 +1959,22 @@ static HRESULT WINAPI media_engine_sink_events_Invoke(IMFAsyncCallback *iface, I
+     switch (event)
+     {
+         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
+-            media_engine_notify_live_event(engine, event, 0, 0);
++            /* The sink must be the one of the current source's presentation: a notification of the sink of a
++             * source that SetSource() has replaced is stale, also when it is delivered after the new
++             * presentation was installed (and describes the new source's generation by then). */
++            if (media_engine_source_is_current(engine, engine->presentation.generation)
++                    && video_frame_sink_is_producer(engine->presentation.frame_sink, producer))
++                media_engine_notify_live_event(engine, event, 0, 0);
++            else
++                TRACE("Ignoring first frame of a replaced source.\n");
+             break;
+         default:
+             ;
+     }
+ 
+     media_engine_unlock(engine);
++    if (producer)
++        IUnknown_Release(producer);
+ 
+     return S_OK;
+ }
+@@ -2090,6 +2172,7 @@ static void media_engine_clear_presentation(struct media_engine *engine)
+     engine->presentation.source = NULL;
+     engine->presentation.pd = NULL;
+     engine->presentation.topology_request = 0;
++    engine->presentation.topology_id = 0;
+     engine->presentation.frame_sink = NULL;
+ 
+     /* start_position is pending value state owned by the current source
+@@ -2286,6 +2369,10 @@ static HRESULT media_engine_create_topology(struct media_engine *engine, IMFMedi
+         IMFTopology_SetUINT32(topology, &MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES, TRUE);
+         IMFTopology_SetUINT32(topology, &MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK, TRUE);
+ 
++        /* Recorded before the session can report on it: its events wait for engine->cs, which is held. */
++        if (SUCCEEDED(hr))
++            IMFTopology_GetTopologyID(topology, &engine->presentation.topology_id);
++
+         if (SUCCEEDED(hr) && SUCCEEDED(hr = IMFMediaSession_SetTopology(engine->session,
+                 MFSESSION_SETTOPOLOGY_IMMEDIATE, topology)))
+             engine->presentation.topology_request = ++engine->topology_requests;
+@@ -2683,6 +2770,7 @@ static HRESULT media_engine_set_source(struct media_engine *engine, IMFByteStrea
+     HRESULT hr = S_OK;
+ 
+     generation = ++engine->source_generation;
++    InterlockedCompareExchange64(&engine->notify_generation, generation, engine->notify_generation); /* written under cs only */
+     engine->buffering = FALSE;
+ 
+     engine->error_code = MF_MEDIA_ENGINE_ERR_NOERROR;
+diff --git a/dlls/mfmediaengine/mediaengine_private.h b/dlls/mfmediaengine/mediaengine_private.h
+--- a/dlls/mfmediaengine/mediaengine_private.h
++++ b/dlls/mfmediaengine/mediaengine_private.h
+@@ -23,6 +23,7 @@ struct video_frame_sink;
+ HRESULT create_video_frame_sink(IMFMediaType *media_type, IUnknown *device_manager, IMFAsyncCallback *events_callback,
+     struct video_frame_sink **sink);
+ HRESULT video_frame_sink_query_iface(struct video_frame_sink *object, REFIID riid, void **obj);
++BOOL video_frame_sink_is_producer(struct video_frame_sink *sink, IUnknown *object);
+ ULONG video_frame_sink_release(struct video_frame_sink *sink);
+ int video_frame_sink_get_sample(struct video_frame_sink *sink, IMFSample **sample);
+ HRESULT video_frame_sink_get_pts(struct video_frame_sink *sink, MFTIME clocktime, LONGLONG *pts);
+diff --git a/dlls/mfmediaengine/video_frame_sink.c b/dlls/mfmediaengine/video_frame_sink.c
+--- a/dlls/mfmediaengine/video_frame_sink.c
++++ b/dlls/mfmediaengine/video_frame_sink.c
+@@ -515,7 +515,10 @@ static void video_frame_sink_notify(struct video_frame_sink *sink, unsigned int
+ {
+     IMFAsyncResult *result;
+ 
+-    if (FAILED(MFCreateAsyncResult(NULL, sink->callback, NULL, &result)))
++    /* The notification carries the sink that raised it, so that the engine can tell whether it still is the
++     * sink of the source it is playing when the notification is delivered. The result holds a reference, which
++     * keeps the address from being reused for the sink of a later source until then. */
++    if (FAILED(MFCreateAsyncResult((IUnknown *)&sink->IMFStreamSink_iface, sink->callback, NULL, &result)))
+         return;
+ 
+     IMFAsyncResult_SetStatus(result, event);
+@@ -1383,6 +1386,12 @@ failed:
+     return hr;
+ }
+ 
++/* Whether object is what video_frame_sink_notify() puts in the notifications of the sink. */
++BOOL video_frame_sink_is_producer(struct video_frame_sink *sink, IUnknown *object)
++{
++    return sink && object == (IUnknown *)&sink->IMFStreamSink_iface;
++}
++
+ HRESULT video_frame_sink_query_iface(struct video_frame_sink *sink, REFIID riid, void **obj)
+ {
+     return IMFStreamSink_QueryInterface(&sink->IMFStreamSink_iface, riid, obj);

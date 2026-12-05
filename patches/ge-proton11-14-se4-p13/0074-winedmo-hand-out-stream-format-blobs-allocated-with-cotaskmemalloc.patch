@@ -1,0 +1,225 @@
+Subject: [SE4-P13] winedmo: hand out stream format blobs allocated with CoTaskMemAlloc
+
+winedmo_demuxer_stream_type() and winedmo_transform_get_output_format()
+returned a blob from malloc() of winedmo.dll. winedmo links the msvcrt C
+runtime, whose malloc() uses a heap of its own, while the other user of
+the demuxer API, the media source of mfsrcsnk (one source file, also
+compiled into mfmp4srcsnk and mfasfsrcsnk), releases it with ucrtbase's
+free(), which frees to the process heap. Every get_stream_media_type()
+call there therefore freed a block of another heap: ntdll printed
+"mismatching heap" (about 30 lines when mfmediaengine plays a file through
+the AVI byte stream handler) and the block was leaked.
+
+The blob is now allocated with CoTaskMemAlloc and freed with CoTaskMemFree
+in every caller: mfsrcsnk's media source, and inside winedmo its own media
+source, the quartz parser, the WM reader and the WMA and video decoders
+(winedmo_transform_get_output_format() shares the allocation). The two
+prototypes in winedmo.h say who owns the result.
+
+---
+diff --git a/dlls/mfsrcsnk/media_source.c b/dlls/mfsrcsnk/media_source.c
+--- a/dlls/mfsrcsnk/media_source.c
++++ b/dlls/mfsrcsnk/media_source.c
+@@ -1725,7 +1725,7 @@ static HRESULT get_stream_media_type(str
+     }
+ 
+     hr = media_type ? media_type_from_winedmo_format(*major, format, media_type) : S_OK;
+-    free(format);
++    CoTaskMemFree(format);
+     return hr;
+ }
+ 
+diff --git a/dlls/winedmo/main.c b/dlls/winedmo/main.c
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -649,6 +649,8 @@ NTSTATUS CDECL winedmo_demuxer_stream_na
+ }
+ 
+ 
++/* The format blob is allocated with CoTaskMemAlloc: winedmo links the msvcrt C runtime, whose malloc() uses a heap of its own, while the
++ * callers in other modules (mfsrcsnk) use ucrtbase's. They free it with CoTaskMemFree(), as does everything in winedmo. */
+ static HRESULT get_media_type( UINT code, void *params, struct media_type *media_type,
+                                GUID *major, union winedmo_format **format )
+ {
+@@ -657,7 +659,7 @@ static HRESULT get_media_type( UINT code
+     media_type->format = NULL;
+     if ((status = WINE_UNIX_CALL( code, params )) && status == STATUS_BUFFER_TOO_SMALL)
+     {
+-        if (!(media_type->format = malloc( media_type->format_size ))) return STATUS_NO_MEMORY;
++        if (!(media_type->format = CoTaskMemAlloc( media_type->format_size ))) return STATUS_NO_MEMORY;
+         status = WINE_UNIX_CALL( code, params );
+     }
+ 
+@@ -669,7 +671,7 @@ static HRESULT get_media_type( UINT code
+     }
+ 
+     WARN( "Failed to get media type, code %#x, status %#lx\n", code, status );
+-    free( media_type->format );
++    CoTaskMemFree( media_type->format );
+     return status;
+ }
+ 
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -3191,7 +3191,7 @@ static HRESULT media_source_create(struc
+         if (winedmo_demuxer_stream_type(object->demuxer, i, &major, &fmt) || !fmt)
+         {
+             WARN("Failed to get format for stream %u.\n", i);
+-            free(fmt);
++            CoTaskMemFree(fmt);
+             continue;
+         }
+ 
+@@ -3202,10 +3202,10 @@ static HRESULT media_source_create(struc
+         if (FAILED(hr = stream_descriptor_create(i, &major, fmt, fmt_size, &descriptor)))
+         {
+             WARN("Failed to create stream descriptor %u, hr %#lx.\n", i, hr);
+-            free(fmt);
++            CoTaskMemFree(fmt);
+             continue;
+         }
+-        free(fmt);
++        CoTaskMemFree(fmt);
+ 
+         if (FAILED(hr = media_stream_create(&object->IMFMediaSource_iface, descriptor, i,
+                 IsEqualGUID(&major, &MFMediaType_Video), &stream)))
+diff --git a/dlls/winedmo/video_decoder.c b/dlls/winedmo/video_decoder.c
+--- a/dlls/winedmo/video_decoder.c
++++ b/dlls/winedmo/video_decoder.c
+@@ -1473,7 +1473,7 @@ static HRESULT handle_stream_type_change
+         IMFMediaType_SetBlob(new_type, &MF_MT_PAN_SCAN_APERTURE,
+                 (BYTE *)&format->video.videoInfo.PanScanAperture, sizeof(format->video.videoInfo.PanScanAperture));
+     }
+-    free(format);
++    CoTaskMemFree(format);
+ 
+     if (FAILED(hr))
+         return hr;
+diff --git a/dlls/winedmo/winedmo_quartz_parser.c b/dlls/winedmo/winedmo_quartz_parser.c
+--- a/dlls/winedmo/winedmo_quartz_parser.c
++++ b/dlls/winedmo/winedmo_quartz_parser.c
+@@ -1959,7 +1959,7 @@ static BOOL avi_init_streams(struct dmo_
+             create_dmo_pin(filter, i, name, &mt, duration);
+             FreeMediaType(&mt);
+         }
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     return filter->source_count > 0;
+@@ -2034,7 +2034,7 @@ static BOOL wave_init_streams(struct dmo
+         create_dmo_pin(filter, 0, L"output", &mt, duration);
+         FreeMediaType(&mt);
+     }
+-    free(fmt);
++    CoTaskMemFree(fmt);
+ 
+     return filter->source_count > 0;
+ }
+@@ -2147,7 +2147,7 @@ static BOOL mpeg_init_streams(struct dmo
+             create_dmo_pin(filter, i, name, &mt, duration);
+             FreeMediaType(&mt);
+         }
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     return filter->source_count > 0;
+@@ -2249,7 +2249,7 @@ static BOOL asf_init_streams(struct dmo_
+                 preferred_audio_stream = i;
+         }
+ 
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     if (preferred_audio_stream == UINT_MAX)
+@@ -2281,7 +2281,7 @@ static BOOL asf_init_streams(struct dmo_
+          * completes.  Offer the default audio stream plus video pins only. */
+         if (IsEqualGUID(&major, &MFMediaType_Audio) && i != preferred_audio_stream)
+         {
+-            free(fmt);
++            CoTaskMemFree(fmt);
+             continue;
+         }
+ 
+@@ -2300,7 +2300,7 @@ static BOOL asf_init_streams(struct dmo_
+                 pin->selected = i == preferred_audio_stream;
+             FreeMediaType(&mt);
+         }
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     return filter->source_count > 0;
+@@ -2401,7 +2401,7 @@ static BOOL decodebin_init_streams(struc
+             create_dmo_pin(filter, i, name, &mt, duration);
+             FreeMediaType(&mt);
+         }
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     return filter->source_count > 0;
+diff --git a/dlls/winedmo/wma_decoder.c b/dlls/winedmo/wma_decoder.c
+--- a/dlls/winedmo/wma_decoder.c
++++ b/dlls/winedmo/wma_decoder.c
+@@ -710,7 +710,7 @@ retry:
+          * Keep that discovery internal and immediately retry with the already-selected
+          * consumer-visible output type instead of surfacing a spurious stream change. */
+         if (!winedmo_transform_get_output_format(decoder->winedmo_transform, &major, &new_format))
+-            free(new_format);
++            CoTaskMemFree(new_format);
+         size = info.cbSize;
+         pts = duration = INT64_MIN;
+         out_flags = 0;
+@@ -1192,7 +1192,7 @@ retry:
+ 
+         retried_format_change = TRUE;
+         if (!winedmo_transform_get_output_format(decoder->winedmo_transform, &major, &new_format))
+-            free(new_format);
++            CoTaskMemFree(new_format);
+         out_size = max_size;
+         pts = duration = INT64_MIN;
+         out_flags = 0;
+diff --git a/dlls/winedmo/wm_reader.c b/dlls/winedmo/wm_reader.c
+--- a/dlls/winedmo/wm_reader.c
++++ b/dlls/winedmo/wm_reader.c
+@@ -2316,7 +2316,7 @@ static HRESULT init_stream(struct wm_rea
+                 preferred_audio_stream = i;
+         }
+ 
+-        free(fmt);
++        CoTaskMemFree(fmt);
+     }
+ 
+     if (preferred_audio_stream == UINT_MAX)
+@@ -2363,7 +2363,7 @@ static HRESULT init_stream(struct wm_rea
+         }
+ 
+         winedmo_decoded_format_from_winedmo(&stream->major_type, fmt, &stream->decoded_winedmo_format);
+-        free(fmt);
++        CoTaskMemFree(fmt);
+         stream->decode_stream = true;
+         wm_stream_create_decoder(stream);
+     }
+diff --git a/include/wine/winedmo.h b/include/wine/winedmo.h
+--- a/include/wine/winedmo.h
++++ b/include/wine/winedmo.h
+@@ -77,6 +77,7 @@ NTSTATUS CDECL winedmo_demuxer_read( str
+ NTSTATUS CDECL winedmo_demuxer_seek( struct winedmo_demuxer demuxer, INT64 timestamp );
+ NTSTATUS CDECL winedmo_demuxer_stream_lang( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
+ NTSTATUS CDECL winedmo_demuxer_stream_name( struct winedmo_demuxer demuxer, UINT stream, WCHAR *buffer, UINT len );
++/* *format is allocated with CoTaskMemAlloc, the caller frees it with CoTaskMemFree. */
+ NTSTATUS CDECL winedmo_demuxer_stream_type( struct winedmo_demuxer demuxer, UINT stream,
+                                             GUID *major, union winedmo_format **format );
+ 
+@@ -93,6 +94,7 @@ NTSTATUS CDECL winedmo_transform_get_out
+                                               INT64 *pts, INT64 *duration, DWORD *flags );
+ NTSTATUS CDECL winedmo_transform_drain( struct winedmo_transform transform );
+ NTSTATUS CDECL winedmo_transform_flush( struct winedmo_transform transform );
++/* *format is allocated with CoTaskMemAlloc, the caller frees it with CoTaskMemFree. */
+ NTSTATUS CDECL winedmo_transform_get_output_format( struct winedmo_transform transform,
+                                                      GUID *major, union winedmo_format **format );
+ NTSTATUS CDECL winedmo_transform_set_output_format( struct winedmo_transform transform,

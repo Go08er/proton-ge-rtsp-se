@@ -139,6 +139,13 @@ SE4_NETWORK_CONTRACT=0
 # assertion runs exactly as before.
 ENGINE_LOCK_HELPERS=0
 SAR_UNLOCKED_DRIVER=0
+# SE4-P13 freeze (2026-11-28): 0107b lets a starved stream past the packet bound and charges MEDIA_SOURCE_QUEUED_PACKET_COST per
+# queued packet against the byte bound (media_stream_starved(), media_source_charged_bytes()); 0112c then lets a starved
+# stream past the byte bound too, but only on an input the demuxer reports finite (WINEDMO_DEMUXER_FLAG_FINITE). With them the
+# queue-bound assertions take their forms: one row per flag, the last entry's first. A later rewrite adds its own flag here.
+STARVED_READ_SERIES=0
+FINITE_INPUT_SERIES=0
+CLOSE_DELIMITED_SERIES=0
 if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   [[ -n "$PATCH_SERIES" ]] \
     || fail "--series is required for a series-specific audit"
@@ -201,6 +208,11 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p4/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-12-se4-p6/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-12-se4-p7/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-12-se4-p8/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-12-se4-p9/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-12-se4-p10/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-12-se4-p12/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-14-se4-p13/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-9-se2-p21/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-9-se2-p20/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' "$PATCH_SERIES"; then
     IMMEDIATE_SEEK_SERIES=1
@@ -228,6 +240,11 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p4/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-12-se4-p6/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-12-se4-p7/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-12-se4-p8/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-12-se4-p9/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-12-se4-p10/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-12-se4-p12/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-14-se4-p13/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-9-se2-p21/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-9-se2-p20/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' "$PATCH_SERIES"; then
     LIVE_BUFFER_SERIES=1
@@ -252,6 +269,11 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p4/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-12-se4-p6/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-12-se4-p7/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-12-se4-p8/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-12-se4-p9/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-12-se4-p10/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-12-se4-p12/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-14-se4-p13/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-9-se2-p21/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-9-se2-p20/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' "$PATCH_SERIES"; then
     EOS_DRAIN_SERIES=1
@@ -276,6 +298,11 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p4/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-12-se4-p6/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-12-se4-p7/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-12-se4-p8/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-12-se4-p9/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-12-se4-p10/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-12-se4-p12/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-14-se4-p13/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-9-se2-p21/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-9-se2-p20/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' "$PATCH_SERIES"; then
     NATIVE_AUDIO_TIMELINE_SERIES=1
@@ -379,6 +406,11 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p4/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-12-se4-p6/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-12-se4-p7/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-12-se4-p8/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-12-se4-p9/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-12-se4-p10/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-12-se4-p12/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-14-se4-p13/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-9-se2-p21/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-9-se2-p20/0009-mfmediaengine-retain-render-clock-frame-demand.patch' "$PATCH_SERIES"; then
     A320_SERIES=1
@@ -411,6 +443,26 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   if grep -q '^ge-proton11-12-se4-p7/' "$PATCH_SERIES"; then
     SE4_NETWORK_CONTRACT=1
   fi
+  # SE4-P8 (2026-11-20): the same network contract for the SE4-P8 patch directory (Wine series = SE4-P7's + any of 0049-0052).
+  if grep -q '^ge-proton11-12-se4-p8/' "$PATCH_SERIES"; then
+    SE4_NETWORK_CONTRACT=1
+  fi
+  # SE4-P9 (2026-11-21): the same network contract for the SE4-P9 patch directory (Wine series = SE4-P7's + the P9 series: 0049-0057, 0059-0068 as final).
+  if grep -q '^ge-proton11-12-se4-p9/' "$PATCH_SERIES"; then
+    SE4_NETWORK_CONTRACT=1
+  fi
+  # SE4-P10 (2026-11-23): the same network contract for the SE4-P10 patch directory (Wine series = SE4-P7's + the P10 series).
+  if grep -q '^ge-proton11-12-se4-p10/' "$PATCH_SERIES"; then
+    SE4_NETWORK_CONTRACT=1
+  fi
+  # SE4-P12 (2026-11-23): the same network contract for the SE4-P12 patch directory (Wine series = SE4-P7's + the P12 series).
+  if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
+    SE4_NETWORK_CONTRACT=1
+  fi
+  # SE4-P13 (2026-11-24): the same network contract for the SE4-P13 patch directory (Wine series = SE4-P7's + the P13 series).
+  if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
+    SE4_NETWORK_CONTRACT=1
+  fi
   if grep -Eq '(^|/)0046-mfmediaengine-never-call-the-application-with-the-engine-lock-held\.patch$' "$PATCH_SERIES"; then
     ENGINE_LOCK_HELPERS=1
   fi
@@ -426,6 +478,38 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   fi
   [[ "$engine_helpers_in_tree" == "$ENGINE_LOCK_HELPERS" ]] \
     || fail "the series (0046 declared: $ENGINE_LOCK_HELPERS) and the prepared mfmediaengine source (lock helpers present: $engine_helpers_in_tree) disagree"
+  if grep -Eq '(^|/)0107b-winedmo-keep-reading-while-a-sample-request-waits-on-an-empty-stream\.patch$' "$PATCH_SERIES"; then
+    STARVED_READ_SERIES=1
+  fi
+  # As for 0046: the series flag and the tree (both 0107b helpers defined) must agree.
+  starved_helpers_in_tree=0
+  if grep -Fq 'static BOOL media_stream_starved(struct media_stream *stream)' "$WINE_TREE/dlls/winedmo/media_source.c" \
+      && grep -Fq 'static UINT64 media_source_charged_bytes(UINT64 bytes, UINT64 packets, BOOL starved)' "$WINE_TREE/dlls/winedmo/media_source.c"; then
+    starved_helpers_in_tree=1
+  fi
+  [[ "$starved_helpers_in_tree" == "$STARVED_READ_SERIES" ]] \
+    || fail "the series (0107b declared: $STARVED_READ_SERIES) and the prepared winedmo source (starved-read helpers present: $starved_helpers_in_tree) disagree"
+  if grep -Eq '(^|/)0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end\.patch$' "$PATCH_SERIES"; then
+    FINITE_INPUT_SERIES=1
+  fi
+  # The same for 0112c: its demuxer flag and the source field it sets.
+  finite_input_in_tree=0
+  if grep -Fq '#define WINEDMO_DEMUXER_FLAG_FINITE   0x00000002' "$WINE_TREE/include/wine/winedmo.h" \
+      && grep -Fq 'object->finite_input = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_FINITE);' "$WINE_TREE/dlls/winedmo/media_source.c"; then
+    finite_input_in_tree=1
+  fi
+  [[ "$finite_input_in_tree" == "$FINITE_INPUT_SERIES" ]] \
+    || fail "the series (0112c declared: $FINITE_INPUT_SERIES) and the prepared winedmo source (finite-input flag present: $finite_input_in_tree) disagree"
+  if grep -Eq '(^|/)0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close\.patch$' "$PATCH_SERIES"; then
+    CLOSE_DELIMITED_SERIES=1
+  fi
+  # The same for 0113 (F2(a)): its option probe in the demuxer.
+  close_delimited_in_tree=0
+  if grep -Fq 'static BOOL http_has_close_delimited_eof(void)' "$WINE_TREE/dlls/winedmo/unix_demuxer.c"; then
+    close_delimited_in_tree=1
+  fi
+  [[ "$close_delimited_in_tree" == "$CLOSE_DELIMITED_SERIES" ]] \
+    || fail "the series (0113 declared: $CLOSE_DELIMITED_SERIES) and the prepared winedmo source (close-delimited EOF probe present: $close_delimited_in_tree) disagree"
   if rg -q '^ge-proton11-6-a32[12]/0005-winedmo-stream-progressive-http-vod\.patch$' "$PATCH_SERIES"; then
     python3 "$ROOT_DIR/tests/progressive-http-vod/test_http_user_agent.py" --wine-tree "$WINE_TREE" >/dev/null
     fact a321_http_user_agent_source_contract passed
@@ -598,7 +682,8 @@ if python3 - "$WINE_TREE/dlls/winedmo/media_source.c" \
     "$REQUIRE_A311_SERIES" \
     "$REQUIRE_A312_SERIES" \
     "$RTSP_DRAIN_SERIES" "$A320_SERIES" "$IMMEDIATE_SEEK_SERIES" "$HLS_PROBE_SERIES" \
-    "$LIVE_BUFFER_SERIES" "$EOS_DRAIN_SERIES" "$SE4_NETWORK_CONTRACT" "$ENGINE_LOCK_HELPERS" <<'PY'
+    "$LIVE_BUFFER_SERIES" "$EOS_DRAIN_SERIES" "$SE4_NETWORK_CONTRACT" "$ENGINE_LOCK_HELPERS" "$STARVED_READ_SERIES" \
+    "$FINITE_INPUT_SERIES" "$CLOSE_DELIMITED_SERIES" <<'PY'
 from pathlib import Path
 import sys
 
@@ -617,6 +702,9 @@ live_buffer = sys.argv[14] == "1"
 eos_drain = sys.argv[15] == "1"
 se4_network = sys.argv[16] == "1"
 engine_lock_helpers = sys.argv[17] == "1"
+starved_read = sys.argv[18] == "1"
+finite_input = sys.argv[19] == "1"
+close_delimited = sys.argv[20] == "1"
 
 def region(text, start, end):
     begin = text.index(start)
@@ -640,6 +728,9 @@ def require_order_alt(body, *needles):
 
 # 0046 acquire/release spellings accepted with engine_lock_helpers (see the helper proofs below).
 LOCK_ACQ = ("EnterCriticalSection(&engine->cs)", "media_engine_lock_wq(engine,", "media_engine_lock(engine,")
+# SE4-P9 (0062b): the source-load callback acquires through media_engine_lock_load() (same lock, kept across its session calls);
+# accepted by name only for the load handler, and only when the helper is proven below to go through media_engine_lock_common.
+LOCK_ACQ_LOAD = LOCK_ACQ + (("media_engine_lock_load(engine,",) if "static void media_engine_lock_load(" in engine else ())
 LOCK_REL = ("LeaveCriticalSection(&engine->cs)", "media_engine_unlock(engine)")
 if engine_lock_helpers:
     # The helpers are what they claim: the acquire helpers enter the engine CS through media_engine_lock_common,
@@ -649,8 +740,20 @@ if engine_lock_helpers:
     assert "EnterCriticalSection(&engine->cs)" in lock_common.replace("TryEnterCriticalSection", "")
     lock_app = region(engine, "static void media_engine_lock(", "static void media_engine_lock_wq(")
     assert "media_engine_lock_common(engine, site" in lock_app
-    lock_wq = region(engine, "static void media_engine_lock_wq(", "static void media_engine_check_app_call(")
+    # 0062b adds media_engine_lock_load() after media_engine_lock_wq(): each helper is proven on its own region.
+    lock_wq = region(engine, "static void media_engine_lock_wq(",
+            "static void media_engine_lock_load(" if "static void media_engine_lock_load(" in engine
+            else "static void media_engine_check_app_call(")
     assert "media_engine_lock_common(engine, site" in lock_wq
+    # SE4-P9 (0075/0086): media_engine_lock_frame() follows media_engine_lock_load(); the load helper's region ends there.
+    after_load = "static void media_engine_lock_frame(" if "static void media_engine_lock_frame(" in engine \
+            else "static void media_engine_check_app_call("
+    if "static void media_engine_lock_load(" in engine:
+        lock_load = region(engine, "static void media_engine_lock_load(", after_load)
+        assert "media_engine_lock_common(engine, site" in lock_load
+    if "static void media_engine_lock_frame(" in engine:
+        lock_frame = region(engine, "static void media_engine_lock_frame(", "static void media_engine_check_app_call(")
+        assert "media_engine_lock_common(engine, site" in lock_frame
     unlock_body = region(engine, "static void media_engine_unlock(", "static BOOL media_engine_drop_lock(")
     assert "LeaveCriticalSection(&engine->cs)" in unlock_body
     drop_lock = region(engine, "static BOOL media_engine_drop_lock(", "static void media_engine_retake_lock(")
@@ -709,8 +812,11 @@ clear_presentation = region(engine, "static void media_engine_clear_presentation
         "static void media_engine_clear_effects")
 free_engine = region(engine, "static void free_media_engine",\
         "static ULONG WINAPI media_engine_Release")
+# SE4-P9 (0062b): media_engine_start_playback() returns BOOL (the caller learns whether the engine lock was released);
+# the region ends at its definition in either spelling.
 topology = region(engine, "static HRESULT media_engine_create_topology",\
-        "static void media_engine_start_playback")
+        "static BOOL media_engine_start_playback" if "static BOOL media_engine_start_playback" in engine \
+        else "static void media_engine_start_playback")
 topology_after_clear = topology[topology.index("media_engine_clear_presentation(engine)"):]
 seekable = region(engine, "static HRESULT WINAPI media_engine_GetSeekable",\
         "static BOOL WINAPI media_engine_IsEnded")
@@ -782,8 +888,49 @@ else:
     assert hls_wide.count("/hls_playlist/") == hls_unix.count("/hls_playlist/") == (0 if hls_probe else 1)
 assert "queued_packets += stream->queued_packets" in queues
 assert "queued_bytes += stream->queued_bytes" in queues
-assert "queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS" in queues
-assert "queued_bytes >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES" in queues
+# The emergency bounds of media_source_stream_queues_full(), one row per series flag, the last entry's first (presence of each form).
+if starved_read:
+    assert "if (media_stream_starved(stream)) starved = TRUE;" in queues
+    assert "#define MEDIA_SOURCE_QUEUED_PACKET_COST       256" in source
+    assert "return !stream->eos && !stream->queued_packets && stream->dequeue_waiters;" in region(
+        source, "static BOOL media_stream_starved(struct media_stream *stream)", "\n}\n")
+    assert "return starved ? bytes + packets * MEDIA_SOURCE_QUEUED_PACKET_COST : bytes;" in region(
+        source, "static UINT64 media_source_charged_bytes(UINT64 bytes, UINT64 packets, BOOL starved)", "\n}\n")
+if finite_input:
+    assert starved_read, "0112c builds on 0107b"
+    assert "object->finite_input = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_FINITE);" in source
+    assert "if (demuxer->finite_input) params->flags |= WINEDMO_DEMUXER_FLAG_FINITE;" in demux
+    assert "demuxer->finite_input = demuxer_input_is_finite( demuxer );" in demux
+    assert "source->has_duration" not in queues   # beside the presence checks: 0111's form is replaced, not kept
+    queue_bounds = ("(!starved && queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS)",
+                    "((!starved || !source->finite_input) && media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)")
+elif starved_read:
+    queue_bounds = ("(!starved && queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS)",
+                    "media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES")
+else:
+    queue_bounds = ("queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS",
+                    "queued_bytes >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES")
+# A bound may wrap across source lines: the finite-input row is matched on the whitespace-normalised function text
+bound_text = " ".join(queues.split()) if finite_input else queues
+for bound in queue_bounds:
+    assert bound in bound_text
+for gone in ("media_source_live_catch_up", "media_stream_live_timeline", "media_stream_live_slip", "catchup_engaged",
+             "MEDIA_PACKET_DISCONTINUITY"):
+    assert gone not in source, gone
+# 0113 (F2(a)): the option is set only for a streamed (direct HTTP) reconnect and only when the linked libavformat has it.
+if close_delimited:
+    assert finite_input, "0113 builds on 0112c"
+    assert demux.count("static BOOL http_has_close_delimited_eof(void)") == 1
+    probe = region(demux, "static BOOL http_has_close_delimited_eof(void)", "\n}\n")
+    assert 'const AVClass *class = avio_protocol_get_class( "http" );' in probe
+    assert 'return class && av_opt_find( &class, "close_delimited_eof", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ );' in probe
+    reconnect = region(demux, "static int set_http_reconnect_options( AVDictionary **options, BOOL streamed )", "\n}\n")
+    require_order(reconnect, '(streamed && av_dict_set( options, "reconnect_streamed", "1", 0 ) < 0)',
+                  '(streamed && http_has_close_delimited_eof()', 'av_dict_set( options, "close_delimited_eof", "1", 0 ) < 0)',
+                  'av_dict_set( options, "reconnect_on_network_error", "1", 0 ) < 0')
+    assert demux.count('"close_delimited_eof"') == 2   # the probe and the one dictionary entry
+else:
+    assert "close_delimited_eof" not in demux
 if rtsp_drain_series:
     assert "if (primed && any_packet_full)" in queues
     assert "if (primed && any_byte_full)" in queues
@@ -792,8 +939,7 @@ if rtsp_drain_series:
 elif live_buffer:
     # Live 1x retains packets; ordinary backpressure still applies elsewhere,
     # and the aggregate emergency bounds remain unconditional.
-    expected = ("return !any_active || queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS "
-                "|| queued_bytes >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES "
+    expected = ("return !any_active || " + " || ".join(queue_bounds) + " "
                 "|| ((!source->live_enabled || source->rate != 1.0f) && primed && any_full "
                 "&& (!source->read_ahead || !duration_known) "
                 "&& !InterlockedCompareExchange(&source->buffering, 0, 0)) "
@@ -883,7 +1029,7 @@ assert "IMFSourceResolver_EndCreateObjectFromByteStream" in load_end
 if engine_lock_helpers:
     require_order_alt(load_invoke, "media_engine_end_source_load(engine, context, result, &object)",
             "generation = context->generation", "IUnknown_Release(state)",
-            LOCK_ACQ,
+            LOCK_ACQ_LOAD,
             "!media_engine_source_is_current(engine, generation)",
             "media_engine_discard_source_object(object)")
 else:
@@ -892,6 +1038,27 @@ else:
             "EnterCriticalSection(&engine->cs)",
             "!media_engine_source_is_current(engine, generation)",
             "media_engine_discard_source_object(object)")
+# SE4-P9 (0081 + 0063b r3 + 0062b r4): a load is two halves, the handler on the dispatcher (end_source_load, LOADSTART, the
+# characteristics read once with no engine lock held, then the engine lock and the generation check) and
+# media_engine_load_topology_Invoke() on the standard queue (the state is released, then media_engine_lock_load(), then the
+# generation check). The ordering above is then satisfied by the first half alone, so each half is checked on its own.
+if "static HRESULT WINAPI media_engine_load_topology_Invoke(" in engine:
+    load_first = region(engine, "static HRESULT WINAPI media_engine_load_handler_Invoke",
+            "static ULONG WINAPI media_engine_load_topology_AddRef")
+    load_topology = region(engine, "static HRESULT WINAPI media_engine_load_topology_Invoke(",
+            "/* The callback's Invoke(): media_engine_load_handler_Invoke()")
+    if engine_lock_helpers:
+        require_order_alt(load_first, "media_engine_end_source_load(engine, context, result, &object)",
+                "generation = context->generation", "IUnknown_Release(state)",
+                "IMFMediaSource_GetCharacteristics(source, &characteristics)",
+                LOCK_ACQ_LOAD,
+                "!media_engine_source_is_current(engine, generation)",
+                "media_engine_discard_source_object(object)")
+        require_order_alt(load_topology, "generation = context->generation", "IUnknown_Release(state)",
+                LOCK_ACQ_LOAD,
+                "!media_engine_source_is_current(engine, generation)",
+                "media_engine_create_topology(engine, source, generation)",
+                "media_engine_discard_source_object(object)")
 assert load_invoke.count("media_engine_source_is_current(engine, generation)") >= 4
 require_order(load_invoke, "media_engine_create_topology(engine, source, generation)",
         "start_playback = engine->playback_requested",
@@ -945,7 +1112,18 @@ else:
             "if (shutdown_session && engine->session)",
             "IMFMediaSession_Shutdown(engine->session)",
             "IMFMediaSession_Release(engine->session)")
-assert topology.count("media_engine_source_is_current(engine, generation)") >= 3
+if (topology.index("media_engine_clear_presentation(engine)")
+        > topology.index("IMFMediaSource_CreatePresentationDescriptor(source, &pd)")):
+    # SE4-P10 (0087): the clear follows stream selection; its re-check is the pre-install one (two checks, not three)
+    assert topology.count("media_engine_source_is_current(engine, generation)") >= 2
+    require_order(topology, "media_engine_source_is_current(engine, generation)",
+            "IMFMediaSource_CreatePresentationDescriptor(source, &pd)", "media_engine_clear_presentation(engine)")
+    recheck = topology_after_clear.index("if (!media_engine_source_is_current(engine, generation))")
+    between = topology_after_clear[recheck:topology_after_clear.index("engine->presentation.source = source")]
+    assert not any(x in between for x in ("media_engine_clear_presentation", "media_engine_drop_lock", "LeaveCriticalSection",
+            "media_engine_unlock", "IMFMediaSource_Shutdown", "flush"))
+else:
+    assert topology.count("media_engine_source_is_current(engine, generation)") >= 3
 require_order(topology_after_clear, "media_engine_clear_presentation(engine)",
         "if (!media_engine_source_is_current(engine, generation))",
         "engine->presentation.source = source")
@@ -1430,6 +1608,128 @@ if grep -Eq '^(proposed|ge-proton11-7-se2-p19b)/0061-winedmo-preserve-demuxed-vi
   python3 "$ROOT_DIR/tests/mpeg-video-timestamps/test_source_metadata.py" --wine-tree "$WINE_TREE" --audit-only >/dev/null \
     || fail "separate compressed video PTS/DTS source contract is incomplete"
   fact compressed_video_metadata_audit passed
+fi
+
+# SE4-P12 (2026-11-23): SE4-P12 parks 0057, 0059, 0075, 0087 and the engine part of 0101. Their code must be absent: the
+# identifiers they add, 0075's engine call of video_frame_sink_notify(), 0101's guarded session Start, and 0087's SE4-P10 order of
+# create_topology() (the clear after stream selection).
+if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
+  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P12 parked code is present"
+import re, sys
+from pathlib import Path
+w, found = Path(sys.argv[1]), []
+absent = {
+    'dlls/mfmediaengine/main.c': ['FLAGS_ENGINE_SOURCE_STARTING', 'media_engine_notify_playing', 'media_engine_skip_start_position_seek',
+                                  'media_engine_stop_replaced_presentation', 'media_engine_set_frame_size', 'media_engine_get_transfer_frame',
+                                  'size_topology_id'],
+    'dlls/mfmediaengine/video_frame_sink.c': ['video_frame_sink_get_visible_size', 'video_frame_layout'],
+    'dlls/mfmediaengine/mediaengine_private.h': ['video_frame_sink_get_visible_size', 'video_frame_sink_notify'],
+    'dlls/mf/session.c': ['xvp_fallback', 'pending_xvp_format', 'xvp_update_sink_format', 'source_sized', 'xvp_keep_previous_output'],
+    'dlls/mf/mf_private.h': ['topology_node_inherits_xvp_size'],
+    'dlls/mf/topology.c': ['topology_node_inherits_xvp_size', 'topology_node_mark_xvp_size_inherited'],
+    'dlls/mf/topology_loader.c': ['topology_node_mark_xvp_size_inherited', 'topology_branch_can_follow_video_size'],
+}
+for f, names in absent.items():
+    text = (w / f).read_text(errors='replace')
+    found += ['%s: %s' % (f, n) for n in names if re.search(r'\b%s\b' % n, text)]
+engine = (w / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
+if 'video_frame_sink_notify(engine->' in engine:
+    found.append('main.c: video_frame_sink_notify(engine->...')
+if 'if (FAILED(IMFMediaSession_Start(' in engine:
+    found.append('main.c: the guarded session Start')
+i = engine.index('static HRESULT media_engine_create_topology')
+topology = engine[i:engine.index('\nstatic ', i + 10)]
+if topology.index('media_engine_clear_presentation(engine)') > topology.index('IMFMediaSource_CreatePresentationDescriptor(source, &pd)'):
+    found.append('create_topology(): the clear after stream selection')
+if found:
+    print('SE4-P12 parked code present: ' + '; '.join(found), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  fact se4_p12_parked_code_absent passed
+fi
+
+# SE4-P12 (2026-11-23): 0102. A looping presentation whose start already counts as its end (a duration of 1 ms or less) must end as it does
+# without looping: handle_ended() loops only when the seek to 0 does not end playback (media_engine_seek_ends_playback()).
+if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
+  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P12 end-of-stream loop guard is missing"
+import sys
+from pathlib import Path
+engine = (Path(sys.argv[1]) / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
+i = engine.index('static BOOL media_engine_handle_ended(struct media_engine *engine)\n{')
+ended = engine[i:engine.index('\n}\n', i)]
+missing = [what for what, ok in (
+    ('the guarded loop test in handle_ended()',
+     'if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))' in ended),
+    ('no unguarded loop test in handle_ended()', '    if (engine->flags & FLAGS_ENGINE_LOOP)\n' not in ended),
+    ('the helper, defined once',
+     engine.count('static BOOL media_engine_seek_ends_playback(const struct media_engine *engine, double seektime)\n{') == 1),
+    ('the seek path uses the helper', 'if (media_engine_seek_ends_playback(engine, seektime))' in engine)) if not ok]
+if missing:
+    print('SE4-P12 loop guard: ' + '; '.join(missing), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  fact se4_p12_loop_guard_present passed
+fi
+
+# SE4-P13 (2026-11-24): SE4-P12 parks 0057, 0059, 0075, 0087 and the engine part of 0101. Their code must be absent: the
+# identifiers they add, 0075's engine call of video_frame_sink_notify(), 0101's guarded session Start, and 0087's SE4-P10 order of
+# create_topology() (the clear after stream selection).
+if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
+  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P13 parked code is present"
+import re, sys
+from pathlib import Path
+w, found = Path(sys.argv[1]), []
+absent = {
+    'dlls/mfmediaengine/main.c': ['FLAGS_ENGINE_SOURCE_STARTING', 'media_engine_notify_playing', 'media_engine_skip_start_position_seek',
+                                  'media_engine_stop_replaced_presentation', 'media_engine_set_frame_size', 'media_engine_get_transfer_frame',
+                                  'size_topology_id'],
+    'dlls/mfmediaengine/video_frame_sink.c': ['video_frame_sink_get_visible_size', 'video_frame_layout'],
+    'dlls/mfmediaengine/mediaengine_private.h': ['video_frame_sink_get_visible_size', 'video_frame_sink_notify'],
+    'dlls/mf/session.c': ['xvp_fallback', 'pending_xvp_format', 'xvp_update_sink_format', 'source_sized', 'xvp_keep_previous_output'],
+    'dlls/mf/mf_private.h': ['topology_node_inherits_xvp_size'],
+    'dlls/mf/topology.c': ['topology_node_inherits_xvp_size', 'topology_node_mark_xvp_size_inherited'],
+    'dlls/mf/topology_loader.c': ['topology_node_mark_xvp_size_inherited', 'topology_branch_can_follow_video_size'],
+}
+for f, names in absent.items():
+    text = (w / f).read_text(errors='replace')
+    found += ['%s: %s' % (f, n) for n in names if re.search(r'\b%s\b' % n, text)]
+engine = (w / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
+if 'video_frame_sink_notify(engine->' in engine:
+    found.append('main.c: video_frame_sink_notify(engine->...')
+if 'if (FAILED(IMFMediaSession_Start(' in engine:
+    found.append('main.c: the guarded session Start')
+i = engine.index('static HRESULT media_engine_create_topology')
+topology = engine[i:engine.index('\nstatic ', i + 10)]
+if topology.index('media_engine_clear_presentation(engine)') > topology.index('IMFMediaSource_CreatePresentationDescriptor(source, &pd)'):
+    found.append('create_topology(): the clear after stream selection')
+if found:
+    print('SE4-P13 parked code present: ' + '; '.join(found), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  fact se4_p13_parked_code_absent passed
+fi
+
+# SE4-P13 (2026-11-24): 0102. A looping presentation whose start already counts as its end (a duration of 1 ms or less) must end as it does
+# without looping: handle_ended() loops only when the seek to 0 does not end playback (media_engine_seek_ends_playback()).
+if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
+  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P13 end-of-stream loop guard is missing"
+import sys
+from pathlib import Path
+engine = (Path(sys.argv[1]) / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
+i = engine.index('static BOOL media_engine_handle_ended(struct media_engine *engine)\n{')
+ended = engine[i:engine.index('\n}\n', i)]
+missing = [what for what, ok in (
+    ('the guarded loop test in handle_ended()',
+     'if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))' in ended),
+    ('no unguarded loop test in handle_ended()', '    if (engine->flags & FLAGS_ENGINE_LOOP)\n' not in ended),
+    ('the helper, defined once',
+     engine.count('static BOOL media_engine_seek_ends_playback(const struct media_engine *engine, double seektime)\n{') == 1),
+    ('the seek path uses the helper', 'if (media_engine_seek_ends_playback(engine, seektime))' in engine)) if not ok]
+if missing:
+    print('SE4-P13 loop guard: ' + '; '.join(missing), file=sys.stderr)
+    raise SystemExit(1)
+PY
+  fact se4_p13_loop_guard_present passed
 fi
 
 fact structural_audit passed
