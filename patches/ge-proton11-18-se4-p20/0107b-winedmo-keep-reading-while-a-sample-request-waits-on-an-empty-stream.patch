@@ -1,0 +1,143 @@
+Subject: [SE4-P13] winedmo: keep reading while a sample request waits on an empty stream
+
+Before each demuxer read, the demux thread stops once 1,024 packets or 64 MiB of payload are queued over all
+active streams, whichever stream holds them. A stream whose own queue is empty then gets no further packets
+until another stream is drained. A synchronous source reader cannot drain one: mfreadwrite answers an
+ordinary ReadSample(MF_SOURCE_READER_ANY_STREAM) by reading the selected stream with the lowest last
+delivered time, and it issues one request at a time. When one track ends well before the other, the reader
+waits on the ended track, whose end of stream is raised only at demuxer end of file. The other track's tail,
+queued but never requested, fills the queue to the threshold and keeps the demuxer from reaching end of
+file. The read never returns.
+
+Seen with a stream-copied MP4 served over loopback HTTP and read with both streams selected, continuing past
+each stream's own end of stream: 2 s of H.264 with 35 s of AAC (1,548 audio packets after the last video
+packet), and its mirror, 2 s of AAC with 50 s of H.264 (1,440 video packets after the last audio packet).
+Each read was given 10 s. Without this change every run stopped with neither end of stream delivered: after
+163 and 155 reads of the native samples (136 for the first file read through the decoders), 3 of 3 runs per
+file on x86_64 and 1 of 1 on i386, on each of two builds. Unmodified GE-Proton11-14 read both files to both
+ends of stream in under a second, as did the GE-Proton11-12 based builds. Reading the other stream directly
+after the stall drained 1,540 audio or 1,441 video samples, after which both ends of stream arrived.
+
+The change: count the sample requests that are waiting for a packet on each stream, under the stream's queue
+lock. While an active stream that has not ended has a waiting request and nothing queued, the packet count no
+longer stops the reader. Only the byte threshold does then, and it charges each queued packet 256 bytes
+beyond its payload, so a long run of small packets is also stopped. The buffering timer releases a hold on
+the same charged threshold, so a hold cannot outlast a reader that has stopped on it; its 1,024-packet
+release is unchanged. Otherwise the payload threshold applies at all times as before, and the other
+backpressure tests already let a starved stream through.
+
+Like the existing thresholds, this one is tested before a read. While starved, the source stops before its next
+read once queued payload bytes plus 256 bytes per queued packet reach 64 MiB across active streams. The
+crossing read can add one whole packet. With minimal packets that is about 261,000 queued packets, against
+1,024 packets otherwise. Where the other stream's tail is larger than that, a serial reader still stops before
+end of file. Unmodified GE-Proton11-14 does not stop reading there.
+
+---
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -251,6 +251,8 @@
+ #define MEDIA_SOURCE_MAX_QUEUED_BYTES   (8 * 1024 * 1024)
+ #define MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS 1024
+ #define MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES   (64 * 1024 * 1024)
++/* What a queued packet costs beyond its payload: the packet and two heap blocks. */
++#define MEDIA_SOURCE_QUEUED_PACKET_COST       256
+ #define BUFFERING_RESERVE 50000000 /* Five seconds, in 100 ns units. */
+ static const LONGLONG live_targets[] = {4000000, 6000000, 9000000, 14000000, 21000000, 32000000, 50000000};
+ #define LIVE_QUIET_MS 180000
+@@ -297,6 +299,7 @@
+     UINT64 queued_bytes;
+     UINT64 queued_duration;
+     UINT queued_unknown, starved_ms;
++    UINT dequeue_waiters; /* Sample requests waiting for a packet, under queue_cs. */
+     ULONGLONG starvation_window;
+     LONGLONG delivered_start, delivered_end;
+     BOOL delivered_known;
+@@ -322,6 +325,18 @@
+     return tail && FAILED(LIST_ENTRY(tail, struct media_packet, entry)->error);
+ }
+ 
++/* Queue lock held. A sample request waits on a stream that has nothing queued and has not ended. */
++static BOOL media_stream_starved(struct media_stream *stream)
++{
++    return !stream->eos && !stream->queued_packets && stream->dequeue_waiters;
++}
++
++/* The bytes counted against MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES. */
++static UINT64 media_source_charged_bytes(UINT64 bytes, UINT64 packets, BOOL starved)
++{
++    return starved ? bytes + packets * MEDIA_SOURCE_QUEUED_PACKET_COST : bytes;
++}
++
+ enum source_async_op
+ {
+     SOURCE_ASYNC_START,
+@@ -520,7 +535,7 @@
+     ULONG generation, i;
+     UINT64 packets = 0, bytes = 0;
+     LONGLONG time;
+-    BOOL ready = TRUE, eligible = TRUE, exhausted = FALSE;
++    BOOL ready = TRUE, eligible = TRUE, exhausted = FALSE, starved = FALSE;
+     HRESULT hr;
+ 
+     if (InterlockedCompareExchange(&source->buffering_poll_busy, 1, 0)) return;
+@@ -551,6 +566,7 @@
+         if (!stream->active) continue;
+         EnterCriticalSection(&stream->queue_cs);
+         packets += stream->queued_packets; bytes += stream->queued_bytes;
++        if (media_stream_starved(stream)) starved = TRUE;
+         eos = stream->eos || media_packet_queue_has_error(stream);
+         if (!eos && (source->live_enabled && source->rate == 1.0f ? live_queue_span(stream) < live_targets[source->live_level] :
+                 stream->queued_unknown || stream->queued_duration < BUFFERING_RESERVE)) ready = FALSE;
+@@ -569,7 +585,9 @@
+     }
+     if (source->buffering)
+     {
+-        if (ready || packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS || bytes >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)
++        /* The same byte threshold that stops the reader, so a hold cannot outlast it. */
++        if (ready || packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS
++                || media_source_charged_bytes(bytes, packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)
+         {
+             live_hold_complete(source, now);
+             source_buffering(source, FALSE);
+@@ -684,6 +702,7 @@
+     BOOL any_active = FALSE;
+     BOOL primed = TRUE;
+     BOOL any_full = FALSE;
++    BOOL starved = FALSE;
+     BOOL duration_full = TRUE, duration_known = TRUE;
+     UINT64 queued_packets = 0;
+     UINT64 queued_bytes = 0;
+@@ -702,6 +721,7 @@
+         }
+         if (!stream->eos) any_active = TRUE;
+         empty = !stream->eos && !stream->queued_packets;
++        if (media_stream_starved(stream)) starved = TRUE;
+         if (!stream->eos && stream->queued_unknown) duration_known = FALSE;
+         if (!stream->eos && (stream->queued_unknown || stream->queued_duration < BUFFERING_RESERVE))
+             duration_full = FALSE;
+@@ -717,8 +737,10 @@
+             any_full = TRUE;
+     }
+ 
+-    return !any_active || queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS
+-            || queued_bytes >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES
++    /* A request waiting on an empty stream can only be answered by reading on,
++     * so the packet count does not stop the reader then; the byte threshold does. */
++    return !any_active || (!starved && queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS)
++            || media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES
+             || ((!source->live_enabled || source->rate != 1.0f) && primed && any_full && (!source->read_ahead || !duration_known)
+             && !InterlockedCompareExchange(&source->buffering, 0, 0))
+             || (source->read_ahead && duration_full);
+@@ -1633,9 +1655,11 @@
+     struct media_packet *pkt = NULL;
+ 
+     EnterCriticalSection(&stream->queue_cs);
++    ++stream->dequeue_waiters;
+     while (generation == stream->request_generation && (source->buffering || list_empty(&stream->packet_queue))
+             && stream->active && !stream->paused && (!stream->eos || source->buffering) && !source->demux_thread_shutdown)
+         SleepConditionVariableCS(&stream->queue_cv, &stream->queue_cs, INFINITE);
++    --stream->dequeue_waiters;
+     if (generation == stream->request_generation && !source->buffering && !list_empty(&stream->packet_queue))
+     {
+         pkt = LIST_ENTRY(list_head(&stream->packet_queue), struct media_packet, entry);

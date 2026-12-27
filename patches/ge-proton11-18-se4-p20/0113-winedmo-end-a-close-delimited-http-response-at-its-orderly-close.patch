@@ -1,0 +1,66 @@
+Subject: [SE4-P13] winedmo: end a close-delimited HTTP response at its orderly close
+
+A direct HTTP response that has no Content-Length, no Content-Range total and no chunked framing ends only
+when the server closes the connection. FFmpeg's HTTP reader reports that close as premature, and with the
+streamed reconnect that this series enables for every direct HTTP source it fetches the body again from byte
+0 and passes the replay on as if it continued the stream. Its retry counters restart with every read, so it
+does this again after each replayed body.
+
+Seen with a 968,146-byte MP4 served that way over loopback (a complete 200, no range support, the end of the
+body marked by the server's close) and read through the source reader: builds with this series' reconnect,
+and unmodified GE-Proton11-14 at a URL ending in .mp4, where GE enables its own, fetched it 9,742 to 34,332
+times within about 30 s (9 to 33 GB) and ended in a read error or timeout without an end of stream.
+Unmodified GE at an extensionless URL, which gets no reconnect, fetched it once and ended cleanly.
+
+The change: where the streamed reconnect is enabled, also set the FFmpeg exports companion's
+close_delimited_eof. An orderly close after body data then ends such a response as end of file, for good: a
+TCP FIN, or a TLS end with or without close_notify, which GnuTLS reports as end of file too. A reset or a
+timeout still reconnects, also when the origin stays away longer than one round of retries, since a
+connection that has reported an error is never ended by its later close; a close before any body byte still
+reconnects too. Sized, chunked and compressed responses, and HLS playlist reloads and segments, are not
+affected. The first playlist of an HLS stream recognized without a .m3u8 hint is read through the same
+response, so a close-delimited one now ends at its close and the stream opens, where it used to be fetched
+again until the open timed out (over loopback: 3 requests and 44 packets, against 60,255 playlist requests
+and a failed open at the 30 s deadline). The option is set only when the linked libavformat has it, since an
+open that leaves an option unused fails.
+
+A live feed served the same way (HTTP-TS, Icecast-style) that closes in an orderly way now ends there
+instead of rejoining when it returns, which is what unmodified GE does on such URLs. A reset or timeout of
+such a feed still rejoins, and chunked live feeds are unchanged.
+
+---
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -1180,14 +1180,30 @@
+     return url && (!strncasecmp( url, "http://", 7 ) || !strncasecmp( url, "https://", 8 ));
+ }
+ 
++/* Whether the linked libavformat has the exports companion's close_delimited_eof
++ * option. An option FFmpeg leaves unused fails the open below, so it is only set
++ * when the library has it; an older one keeps its previous behaviour. */
++static BOOL http_has_close_delimited_eof(void)
++{
++    const AVClass *class = avio_protocol_get_class( "http" );
++
++    return class && av_opt_find( &class, "close_delimited_eof", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ );
++}
++
+ /* GE11-9 enables FFmpeg's HTTP reconnect for .googlevideo.com/videoplayback
+  * and .mp4 URLs only. Give every direct HTTP request the same reconnect, which
+  * resumes at the same byte when the server supports ranges, and retry 5xx
+- * responses (a brief 503 at startup) within the same delays. */
++ * responses (a brief 503 at startup) within the same delays. Where a streamed
++ * reconnect is enabled, an orderly close of a response that has no length ends
++ * it: otherwise FFmpeg takes that close for a broken transfer and fetches the
++ * whole body again from byte 0, as many times as it closes. A reset or a
++ * timeout still reconnects. */
+ static int set_http_reconnect_options( AVDictionary **options, BOOL streamed )
+ {
+     if (av_dict_set( options, "reconnect", "1", 0 ) < 0
+             || (streamed && av_dict_set( options, "reconnect_streamed", "1", 0 ) < 0)
++            || (streamed && http_has_close_delimited_eof()
++                && av_dict_set( options, "close_delimited_eof", "1", 0 ) < 0)
+             || av_dict_set( options, "reconnect_on_network_error", "1", 0 ) < 0
+             || av_dict_set( options, "reconnect_on_http_error", "5xx", 0 ) < 0
+             || av_dict_set( options, "reconnect_delay_max", "5", 0 ) < 0)

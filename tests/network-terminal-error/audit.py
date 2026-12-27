@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import sys
 
 from seek_policy import check_seek_ownership, ordered
@@ -62,9 +63,13 @@ def require_engine_notifications_outside_lock(engine: str, accepted_error: str) 
     deliver = region(engine, "static void media_engine_deliver_event(", "\n}\n")
     require(deliver, "IMFMediaEngineNotify_EventNotify(engine->callback,",
             "the one application notification call is not in media_engine_deliver_event")
-    # media_engine_unlock() reaches the delivery: it takes the events and delivers them.
+    # media_engine_unlock() reaches the delivery: it takes the events and delivers them. SE4-P15's 0117 takes them one
+    # at a time, oldest first, under the delivery lock (media_engine_take_next_event()); earlier series take a batch
+    # (media_engine_take_events()). The tree's definition selects the spelling; the order is required either way.
+    take = ("media_engine_take_next_event(" if "static BOOL media_engine_take_next_event(" in engine
+            else "media_engine_take_events(")
     unlock = region(engine, "static void media_engine_unlock(", "static BOOL media_engine_drop_lock(")
-    require_order(unlock, "media_engine_take_events(", "media_engine_deliver_event(")
+    require_order(unlock, take, "media_engine_deliver_event(")
 
 
 def read(root: Path, relative: str) -> str:
@@ -426,11 +431,19 @@ def main() -> None:
     if engine_lock_helpers(engine):
         require_engine_notifications_outside_lock(engine, accepted_error)
     else:
-        require_order(
-            accepted_error,
-            "MFMediaEngineNotify_EventNotify",
-            "LeaveCriticalSection(&engine->cs);",
-        )
+        # SE4-P18 R1 (amendment R10, revised R10b 2026-12-07): the accepted error records its state under the lock,
+        # releases it once, and raises ERROR with the values captured under it; nothing else follows the release in
+        # this region. Before SE4-P18 this required the raise before the release (lock held).
+        code = re.sub(r"/\*.*?\*/", "", accepted_error, flags=re.S)
+        if code.count("LeaveCriticalSection(&engine->cs);") != 1 or "EnterCriticalSection(" in code:
+            fail("the accepted error does not release the engine lock exactly once")
+        before, after = code.split("LeaveCriticalSection(&engine->cs);")
+        require_order(before, "engine->extended_code = error;", "media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING")
+        if not before.rstrip().endswith(";"):
+            fail("the engine lock release in the accepted error is conditional")
+        if " ".join(after.split()) != ("IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, "
+                                        "error_code, error);"):
+            fail("the accepted error does more than raise ERROR with the captured values after the release")
     forbid(
         error_case,
         "MF_MEDIA_ENGINE_EVENT_ENDED",

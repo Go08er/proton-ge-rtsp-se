@@ -1,0 +1,98 @@
+Subject: [SE4-P13] winedmo: read a finite source to its end while a stream is starved
+
+The demux thread stops before its next read once 64 MiB of payload, plus 256 bytes per queued packet, are
+queued while a sample request waits on a stream that has nothing queued and has not ended. A track that
+ends early in a file gets its end of stream only at demuxer end of file. When the other track's tail is
+larger than that threshold, the end of stream never comes. Where audio is the presentation clock, the media
+engine then stops at the end of the audio, video stops with it, and the engine never reports that playback
+ended. Unmodified GE-Proton11-14 reads on in that state without a bound, reaches end of file, and plays to
+the end.
+
+Seen through the media engine with two stream-copied or re-encoded MP4 files served over loopback HTTP, each
+with audio for its first 10 s: 90 s of 1080p H.264 at 25 Mbit/s (about 250 MB of video after the audio),
+and 200 s at 5.4 Mbit/s (about 129 MB). On the GE-Proton11-11 and GE-Proton11-12 based builds and on this
+series, video stopped at the end of the audio, buffering started and ended several hundred times, and the
+end of playback was never reported. Unmodified GE-Proton11-12 and GE-Proton11-14 played the first file to
+its end at 90.3 s with 2,699 frames.
+
+The change: while a stream is starved in that sense, a source whose demuxer reported a duration reads on to
+its end, as unmodified GE does, and a source without one keeps the byte threshold. A duration is only this
+change's sign that end of file can be reached; the next change in the series replaces it with a test of
+the input itself. Outside the starved state the thresholds are unchanged. A source that reads on queues
+what remains of its input, as unmodified GE does: a selected track that never gets a packet reads the
+rest of the input ahead.
+
+An allocation that fails while the demux thread reads now ends the read with E_OUTOFMEMORY, as a demuxer out
+of memory already does. Waiting requests, including those held by buffering, return the error, and the
+thread stops. Before, a failed read buffer ended the thread with no error, which left requests waiting, and
+a failed packet copy dropped that packet silently.
+
+---
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -738,9 +738,12 @@
+     }
+ 
+     /* A request waiting on an empty stream can only be answered by reading on,
+-     * so the packet count does not stop the reader then; the byte threshold does. */
++     * so the packet count does not stop the reader then. A source with a known
++     * duration reads on to its end, so that a track which ended early gets its
++     * end of stream; any other source keeps the byte threshold. */
+     return !any_active || (!starved && queued_packets >= MEDIA_SOURCE_EMERGENCY_QUEUED_PACKETS)
+-            || media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES
++            || ((!starved || !source->has_duration)
++            && media_source_charged_bytes(queued_bytes, queued_packets, starved) >= MEDIA_SOURCE_EMERGENCY_QUEUED_BYTES)
+             || ((!source->live_enabled || source->rate != 1.0f) && primed && any_full && (!source->read_ahead || !duration_known)
+             && !InterlockedCompareExchange(&source->buffering, 0, 0))
+             || (source->read_ahead && duration_full);
+@@ -1862,6 +1865,14 @@
+     return deferred;
+ }
+ 
++/* An allocation that fails while reading ends the read as a demuxer out of memory does. */
++static void media_source_queue_alloc_error(struct media_source *source)
++{
++    EnterCriticalSection(&source->demuxer_cs);
++    media_source_queue_demux_error(source, media_source_error_from_demux_status(STATUS_NO_MEMORY));
++    LeaveCriticalSection(&source->demuxer_cs);
++}
++
+ static DWORD CALLBACK source_demux_thread(void *arg)
+ {
+     struct media_source *source = arg;
+@@ -1881,6 +1892,7 @@
+         BYTE *src_data;
+         DWORD data_len;
+         INT64 packet_pts, packet_dts;
++        BOOL alloc_failed = FALSE;
+ 
+         if (source->flushing)
+         {
+@@ -1902,7 +1914,10 @@
+ 
+     retry:
+         if (!(sbuf = simple_buffer_create(buffer_size)))
++        {
++            media_source_queue_alloc_error(source);
+             break;
++        }
+ 
+         output.pBuffer = &sbuf->IMediaBuffer_iface;
+         output.dwStatus = 0;
+@@ -2058,9 +2073,15 @@
+                 free(pkt->data);
+                 free(pkt);
+             }
++            alloc_failed = TRUE;
+         }
+ 
+         IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
++        if (alloc_failed)
++        {
++            media_source_queue_alloc_error(source);
++            break;
++        }
+     }
+ 
+     TRACE("Demux thread stopping for source %p.\n", source);

@@ -73,8 +73,13 @@ project="$work_dir/project"
 mkdir -- "$project"
 # A Nix store input lacks Git administration. Make a fresh local index for
 # source/preflight checks; never alter the caller's repository or history.
-tar -C "$kit" --exclude='./.git' --exclude='./result*' -cf - . | tar -C "$project" -xf -
+tar -C "$kit" --exclude='./.git' --exclude='./result*' --exclude='./compat' -cf - . | tar -C "$project" -xf -
 chmod -R u+w "$project"
+# The shared scripts and tests of this checkout build SE4-P20 only. This build uses the earlier ones.
+if [[ -d "$kit/compat/before-se4-p20" ]]; then
+  cp -a -- "$kit/compat/before-se4-p20/." "$project/"
+  chmod -R u+w "$project"
+fi
 git -C "$project" init -q
 git -C "$project" add .
 cd "$project"

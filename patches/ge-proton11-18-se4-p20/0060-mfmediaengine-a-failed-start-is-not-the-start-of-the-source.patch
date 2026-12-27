@@ -1,0 +1,66 @@
+Subject: [SE4-P13] mfmediaengine: a failed MESessionStarted is not the start of the source
+
+The engine handled MESessionStarted without looking at its status, so a
+Start that the session had failed was taken for a Start that had run, and
+raised PLAYING.
+
+The session completes the Start it cancels with MF_E_INVALIDREQUEST when it
+notices that the source of that Start was shut down
+(session_handle_source_shutdown()). SetSource() shuts the old source down
+while the new source is being installed, so an application that replaces
+the source while a Start or a seek of the old one is in flight receives, for
+the new source, a PLAYING that belongs to the old source's cancelled Start,
+before the new source has started. A player that treats PLAYING as "the
+video runs" sees a video that runs when nothing runs yet.
+
+MESessionStarted now raises PLAYING only when its status is a success.
+Nothing else is changed for a failed Start: it still completes a pending
+seek and clears the pending state exactly as before. In particular a
+seek-Start that fails with MF_E_INVALID_POSITION (a position past the end,
+mf/session.c) is how the engine learns that a seek of the current source is
+over, and it must go on completing it.
+
+This patch only stops the false PLAYING. It does not make the new source
+start; that is the mf patch "start a stopped session on a stopped presentation
+clock", which this one is meant to accompany.
+
+This applies on top of the patch that makes the engine ignore the
+notifications of a replaced source.
+
+Rebased to the P9 series order, no content change.
+
+Rebased onto the series without 0046, no content change: the added and removed lines are
+the same; only the context and the line numbers differ (the engine lock is taken with
+EnterCriticalSection() again).
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -1227,8 +1227,16 @@ buffering_done:
+         }
+         case MESessionStarted:
+         {
++            HRESULT started_status;
+             UINT64 generation;
+ 
++            /* A Start that failed did not start anything: the session cancelled it (its source was shut down by
++             * a SetSource(), there was no topology) or could not run it. It is no start of the current source,
++             * so it must not raise PLAYING. Everything else is unchanged: a failed seek-Start still completes
++             * the seek (a position past the end fails with MF_E_INVALID_POSITION, and that is how the engine
++             * learns the seek is over). */
++            if (FAILED(IMFMediaEvent_GetStatus(event, &started_status)))
++                started_status = S_OK;
+             EnterCriticalSection(&engine->cs);
+             generation = engine->source_generation;
+             if (engine->flags & FLAGS_ENGINE_SEEKING)
+@@ -1258,7 +1266,8 @@ buffering_done:
+ 
+             /* A Start queued behind a failed topology fails too; do not follow the
+              * SRC_NOT_SUPPORTED error with a PLAYING event. */
+-            playing_event = !engine->buffering && engine->network_state != MF_MEDIA_ENGINE_NETWORK_NO_SOURCE
++            playing_event = SUCCEEDED(started_status) && !engine->buffering
++                    && engine->network_state != MF_MEDIA_ENGINE_NETWORK_NO_SOURCE
+                     && !(engine->flags & (FLAGS_ENGINE_SCRUBBING | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_PAUSED));
+             if (!(engine->flags & FLAGS_ENGINE_SCRUBBING))
+             {

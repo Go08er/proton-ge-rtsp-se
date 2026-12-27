@@ -1,0 +1,279 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P19] mfmediaengine: raise the notifications of an autoplay start after the lock is released
+
+The autoplay start this series carries makes SetAutoPlay(TRUE) on an idle
+source, with no playback requested, start playback by calling
+IMFMediaEngineEx_Play() with engine->cs held. Play() raises
+PURGEQUEUEDEVENTS, PLAY and WAITING with the lock held, so the
+application's handlers run while the setter's thread holds engine->cs at
+depth two. A PLAY handler that waits for an application mutex deadlocks
+when another application thread holds that mutex and is itself inside an
+engine method that takes engine->cs, GetNetworkState() for example: the
+handler waits for the mutex, the mutex holder waits for the lock, and the
+lock is held by the handler's thread.
+
+SetAutoPlay() no longer calls Play(). Autoplay still starts playback, but
+each notification is raised with the lock released, and the setter starts
+the session only after the last of them:
+
+ - With engine->cs held, the setter stores the property first, so that a
+   SetAutoPlay() from a handler is the latest intent. When the start
+   condition holds (autoplay requested, not shut down, NETWORK_IDLE,
+   playback not requested) and no other autoplay start is raising its
+   PURGEQUEUEDEVENTS, it marks this start as in progress and takes the
+   source generation, the error code and the extended error code. Nothing
+   else changes, so nothing the setter does lets the session's own event
+   handling (a pause, seek or scrub that completes) start playback while
+   the PURGEQUEUEDEVENTS handler runs. A first-frame scrub still in
+   progress can start the session at rate zero in that time, as it would
+   without the setter; that start raises no PLAYING.
+ - It releases the lock and raises PURGEQUEUEDEVENTS.
+ - With the lock held again, it clears the mark. It stops when the engine
+   was shut down or playback is requested already: a Play() from the
+   handler or from another thread has taken over. When the source was
+   replaced, it does what Play() does then: the request stands for the
+   new source, PLAY is raised for it unless the engine waits, and nothing
+   more is done. It stops when the network state is no longer
+   NETWORK_IDLE. It also stops when the error code or the extended error
+   code differs from the one it took: an error was reported for the
+   source while the handler ran, or the application set an error code. A
+   reported error leaves the network state idle, so only the codes show
+   it; they are compared after the replaced-source case, because a new
+   source resets them. Otherwise it makes Play()'s state change by
+   Play()'s rules, except that where Play() starts the session it only
+   notes that a start is due. It releases the lock and raises PLAY at
+   once, when Play() would.
+ - With the lock held, it checks that the engine is not shut down, the
+   source is the same, playback is still requested and the engine is not
+   paused, and stops if not. It raises WAITING, for a source that is not
+   live, only if the engine still waits at that check; the lock is
+   released before WAITING is raised.
+ - When a start is due, it takes the lock a last time and, if the same
+   check holds, applies Play()'s rules to the state then: a pending seek,
+   pause, load or scrub keeps the start pending; otherwise the session is
+   started.
+
+So a Pause() from the PURGEQUEUEDEVENTS handler, on an engine that was
+paused when the setter was called, finds it still paused and changes
+nothing, and the start goes on. A Pause() from the PLAY handler ends the
+start: no WAITING is raised and the setter does not start the session.
+That Pause() asks the session to pause. When the session's Pause()
+succeeds, Pause() raises PAUSE and the engine ends paused. When it fails,
+Pause() returns its error and raises no PAUSE, and the engine is left not
+paused, with no playback requested. An error reported for the source
+while the PURGEQUEUEDEVENTS handler runs ends the start too: after its
+ERROR the setter raises nothing more and starts nothing, and the engine
+stays as the error left it, paused if it was paused. A SetErrorCode()
+call that changes the error code while that handler runs ends the start
+the same way; SetErrorCode() raises no ERROR, and the engine is otherwise
+left as it was. A SetSource() from a handler gives the new source the
+request, as it does under Play(); from the PURGEQUEUEDEVENTS handler,
+only while the new source is still loading, or scrubbing to its first
+frame, when the handler returns. After a Shutdown() from a handler,
+nothing is raised or started. A SetAutoPlay(TRUE) from a handler, or from
+another thread during the start, starts nothing a second time while this
+start is raising its PURGEQUEUEDEVENTS or playback is requested; a
+SetAutoPlay(FALSE) clears the property and playback goes on.
+
+The setter returns S_OK whenever it stores the property, with or without a
+start.
+
+Unchanged: Play() itself, which applications call directly, with its
+notifications raised with the lock held; Load()'s Play() after its own
+release of the lock when AUTO_PLAY is set; and a SetAutoPlay(TRUE) that
+does not start (no source, a source loading, an error that set the
+network state to NO_SOURCE, playback already requested), which stores the
+property only. An error that leaves the network state idle, as the
+session's MEError does, does not stop a SetAutoPlay(TRUE) made after the
+error was reported: that call starts the source again, as Play() does. A
+setter called from a handler of a notification raised with the lock held
+still raises at its caller's depth, as any engine call from such a
+handler does.
+
+Limits: the lock is released between a state change and the notification
+that reports it, and in that gap the session's thread can raise a
+notification of its own. When a pause, seek or scrub was still pending as
+the start was made, its completion starts the session from the session's
+thread. That start's PLAYING can be raised before the setter's PLAY, in
+the gap between the release of the lock and PLAY: no application code
+runs there, but nothing orders the two threads either. It can also be
+raised before the setter's WAITING. When PLAYING has cleared the waiting
+state before the setter checks it, WAITING is not raised at all; when the
+check comes first, WAITING can still follow PLAYING, in the gap between
+the check's release of the lock and WAITING. When SetSource() is called
+while the PURGEQUEUEDEVENTS handler runs, and the handler returns only
+after the new source has loaded and ended its first-frame scrub, the new
+source is left stranded: PLAY is raised for it, but it is not paused, not
+requested and not started. The stop compares values, so an error whose
+codes repeat the ones already set would not be told apart; the session
+forwards only the first terminal error of a source, so a source's own
+errors do not repeat this way. A Play() from another thread starts
+nothing while the engine still waits; once PLAYING has cleared the
+waiting state, a Play() starts the session again, as a Play() on a
+started session always does. An error reported for the source after the
+PURGEQUEUEDEVENTS handler has returned also ends the start: the setter
+starts nothing after it, and the engine is left not paused, with no
+playback requested. Play() would already have started the session; a
+pause, seek or scrub that completed before the error may have started it
+here too. In the two gaps above, one PLAY or WAITING from the setter can
+still follow that ERROR.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -101,6 +101,7 @@ enum media_engine_flags
+     FLAGS_ENGINE_SEEKING = 0x40000,
+     FLAGS_ENGINE_SCRUBBING = 0x80000,
+     FLAGS_ENGINE_PAUSE_PENDING = 0x100000,
++    FLAGS_ENGINE_AUTO_PLAY_STARTING = 0x200000,
+ };
+ 
+ struct vec3
+@@ -3199,22 +3200,142 @@ static BOOL WINAPI media_engine_GetAutoP
+     return value;
+ }
+ 
++static BOOL media_engine_play_continues(struct media_engine *engine, UINT64 generation);
++
+ static HRESULT WINAPI media_engine_SetAutoPlay(IMFMediaEngineEx *iface, BOOL autoplay)
+ {
+     struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
+-    HRESULT hr = S_OK;
++    BOOL autoplay_start = FALSE, notify_play = FALSE, notify_waiting, start = FALSE, is_live = FALSE;
++    DWORD characteristics = 0;
++    UINT64 generation = 0;
++    MF_MEDIA_ENGINE_ERR error_code = MF_MEDIA_ENGINE_ERR_NOERROR;
++    HRESULT extended_code = S_OK;
+ 
+     TRACE("%p, %d.\n", iface, autoplay);
+ 
++    /* The property is stored first, so that a SetAutoPlay() from a handler below is the latest intent. Starting an
++     * idle source raises what Play() raises, but with the lock released: a handler that waits for another application
++     * thread, which is itself inside an engine method, does not deadlock. Until the PURGEQUEUEDEVENTS handler has
++     * returned, only the property and the AUTO_PLAY_STARTING mark change, so nothing the setter does lets a session
++     * event start playback while that handler runs; the setter starts the session only after its last notification. */
+     EnterCriticalSection(&engine->cs);
+     media_engine_set_flag(engine, FLAGS_ENGINE_AUTO_PLAY, autoplay);
+     if (autoplay && !(engine->flags & FLAGS_ENGINE_SHUT_DOWN)
+             && engine->network_state == MF_MEDIA_ENGINE_NETWORK_IDLE
+-            && !engine->playback_requested)
+-        hr = IMFMediaEngineEx_Play(iface);
++            && !engine->playback_requested
++            && !(engine->flags & FLAGS_ENGINE_AUTO_PLAY_STARTING))
++    {
++        autoplay_start = TRUE;
++        media_engine_set_flag(engine, FLAGS_ENGINE_AUTO_PLAY_STARTING, TRUE);
++        generation = engine->source_generation;
++        error_code = engine->error_code;
++        extended_code = engine->extended_code;
++    }
+     LeaveCriticalSection(&engine->cs);
+ 
+-    return hr;
++    if (!autoplay_start)
++        return S_OK;
++
++    IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
++
++    /* A shutdown, or a Play() from the handler or another thread, ends this start. */
++    EnterCriticalSection(&engine->cs);
++    media_engine_set_flag(engine, FLAGS_ENGINE_AUTO_PLAY_STARTING, FALSE);
++    if ((engine->flags & FLAGS_ENGINE_SHUT_DOWN) || engine->playback_requested)
++    {
++        LeaveCriticalSection(&engine->cs);
++        return S_OK;
++    }
++    /* The handler replaced the source: as in Play(), the request stands for the new source, and nothing more is done
++     * for the replaced one. */
++    if (!media_engine_play_continues(engine, generation))
++    {
++        notify_play = !(engine->flags & (FLAGS_ENGINE_SHUT_DOWN | FLAGS_ENGINE_WAITING));
++        LeaveCriticalSection(&engine->cs);
++        if (notify_play)
++            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
++        return S_OK;
++    }
++    /* The start condition is tested again: the handler ran after it was tested. */
++    if (engine->network_state != MF_MEDIA_ENGINE_NETWORK_IDLE)
++    {
++        LeaveCriticalSection(&engine->cs);
++        return S_OK;
++    }
++    /* An error reported for the source while the handler ran also ends the start: it leaves the network state idle,
++     * so only the codes show it. An error code that the application set in that time ends it too. This follows the
++     * replaced-source case, because a new source resets both codes. A repeat of the codes already set is not told
++     * apart, but the session forwards only the first terminal error of a source. */
++    if (engine->error_code != error_code || engine->extended_code != extended_code)
++    {
++        LeaveCriticalSection(&engine->cs);
++        return S_OK;
++    }
++
++    /* Play()'s state change, by Play()'s rules, except that the session is started last. */
++    engine->playback_requested = TRUE;
++    if (!(engine->flags & FLAGS_ENGINE_WAITING))
++    {
++        notify_play = TRUE;
++        media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED, FALSE);
++
++        if (engine->flags & (FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_PAUSE_PENDING))
++            media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++        else if (!(engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING)))
++            start = engine->presentation.generation == engine->source_generation;
++        else
++            media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++
++        media_engine_set_flag(engine, FLAGS_ENGINE_WAITING, TRUE);
++    }
++    else if (engine->flags & FLAGS_ENGINE_PAUSE_PENDING)
++        media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++
++    if (engine->presentation.source && SUCCEEDED(IMFMediaSource_GetCharacteristics(engine->presentation.source, &characteristics)))
++    {
++        is_live = !!(characteristics & MFMEDIASOURCE_IS_LIVE);
++    }
++    LeaveCriticalSection(&engine->cs);
++
++    if (notify_play)
++        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
++
++    /* The start stands while the engine is not shut down, the source is the same, playback is requested and the engine
++     * is not paused. WAITING is raised only while the engine still waits. */
++    EnterCriticalSection(&engine->cs);
++    if (!media_engine_source_is_current(engine, generation) || !engine->playback_requested
++            || (engine->flags & FLAGS_ENGINE_PAUSED))
++    {
++        LeaveCriticalSection(&engine->cs);
++        return S_OK;
++    }
++    notify_waiting = !is_live && (engine->flags & FLAGS_ENGINE_WAITING);
++    LeaveCriticalSection(&engine->cs);
++
++    if (notify_waiting)
++        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_WAITING, 0, 0);
++
++    if (!start)
++        return S_OK;
++
++    /* Play()'s branch rules, applied to the state now. WAITING is not tested: other paths clear it. */
++    EnterCriticalSection(&engine->cs);
++    if (media_engine_source_is_current(engine, generation) && engine->playback_requested
++            && !(engine->flags & FLAGS_ENGINE_PAUSED))
++    {
++        if (engine->flags & (FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_PAUSE_PENDING))
++            media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++        else if (!(engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING)))
++        {
++            if (engine->presentation.generation == engine->source_generation)
++                media_engine_start_playback(engine);
++        }
++        else
++            media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++    }
++    LeaveCriticalSection(&engine->cs);
++
++    return S_OK;
+ }
+ 
+ static BOOL WINAPI media_engine_GetLoop(IMFMediaEngineEx *iface)

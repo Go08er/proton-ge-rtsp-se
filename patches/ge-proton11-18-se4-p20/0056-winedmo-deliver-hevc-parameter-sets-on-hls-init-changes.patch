@@ -1,0 +1,270 @@
+Subject: [SE4-P13] winedmo: deliver HEVC parameter sets across HLS init changes
+
+An fMP4 HLS track can replace its hvcC without repeating VPS/SPS/PPS in
+its video samples. FFmpeg marks the first affected packet with
+NEW_EXTRADATA, but WineDMO copies only the packet payload to Windows.
+The decoder therefore continues to use the original parameter sets.
+
+Use hevc_mp4toannexb for HLS HEVC with an initial hvcC and publish its
+Annex B codec data. This filter reads hvcC at initialization. Prepare a
+new filter and the first converted access unit together on each changed
+record. Deliver the headers after the AUD and before the first slice,
+including on non-IRAP pictures, and retain distinct in-band headers.
+
+A failed update leaves the input packet and active filter available for
+the ordinary read path. Buffer resizing retries the completed packet.
+The existing decoder signals an output size change when it receives the
+first frame with the new dimensions.
+
+Rebased to the P9 series order, no content change.
+
+---
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -32,6 +32,7 @@
+ 
+ #include <libavutil/avstring.h>
+ #include <libavutil/common.h>
++#include <libavutil/intreadwrite.h>
+ #include <libavutil/time.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
+@@ -64,6 +65,8 @@
+ struct stream
+ {
+     AVBSFContext *filter;
++    AVCodecParameters *hevc_type; /* immutable published Annex B type across filter replacements */
++    BOOL warned_hevc_config;
+     BOOL eos;
+     BOOL vc1_asf_startcode_fallback;
+     INT64 timestamp_base;
+@@ -820,6 +823,177 @@
+     }
+ }
+ 
++/* Only fMP4 HEVC in HLS needs its hvcC changes carried across the Windows sample boundary. */
++static BOOL uses_hls_hvcc( const AVFormatContext *ctx, const AVCodecParameters *par )
++{
++    return ctx->iformat && !strcmp( ctx->iformat->name, "hls" ) && par->codec_id == AV_CODEC_ID_HEVC
++            && par->extradata && par->extradata_size >= 23 && par->extradata[0] == 1;
++}
++
++static int create_hls_hevc_filter( const AVCodecParameters *par, const uint8_t *config, size_t size,
++                                   AVBSFContext **result )
++{
++    const AVBitStreamFilter *bsf = av_bsf_get_by_name( "hevc_mp4toannexb" );
++    AVBSFContext *filter;
++    const uint8_t *p, *end;
++    int ret;
++
++    if (!bsf) return AVERROR_BSF_NOT_FOUND;
++    if (size < 23 || size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE || config[0] != 1)
++        return AVERROR_INVALIDDATA;
++
++    /* The filter's bytestream reader zero-fills truncated array headers. */
++    p = config + 23;
++    end = config + size;
++    for (unsigned int i = 0; i < config[22]; ++i)
++    {
++        unsigned int count, type;
++        if (end - p < 3) return AVERROR_INVALIDDATA;
++        type = p[0] & 63;
++        count = AV_RB16( p + 1 );
++        p += 3;
++        while (count--)
++        {
++            unsigned int len;
++            if (end - p < 2) return AVERROR_INVALIDDATA;
++            len = AV_RB16( p );
++            p += 2;
++            if (len < 2 || end - p < len || ((p[0] >> 1) & 63) != type) return AVERROR_INVALIDDATA;
++            p += len;
++        }
++    }
++    if (p != end) return AVERROR_INVALIDDATA;
++
++    if ((ret = av_bsf_alloc( bsf, &filter )) < 0) return ret;
++    if ((ret = avcodec_parameters_copy( filter->par_in, par )) < 0) goto failed;
++    if (config != par->extradata)
++    {
++        av_freep( &filter->par_in->extradata );
++        if (!(filter->par_in->extradata = av_mallocz( size + AV_INPUT_BUFFER_PADDING_SIZE )))
++        {
++            ret = AVERROR(ENOMEM);
++            goto failed;
++        }
++        memcpy( filter->par_in->extradata, config, size );
++        filter->par_in->extradata_size = size;
++    }
++    if ((ret = av_bsf_init( filter )) < 0) goto failed;
++    *result = filter;
++    return 0;
++failed:
++    av_bsf_free( &filter );
++    return ret;
++}
++
++/* Both par_out and the returned access unit use this filter's four-byte start codes. */
++static int annexb_nal_size( const uint8_t *data, int size )
++{
++    for (int i = 4; i <= size - 4; ++i)
++        if (AV_RB32( data + i ) == 1) return i;
++    return size;
++}
++
++struct hevc_nal
++{
++    const uint8_t *data;
++    int size;
++};
++
++static int compare_hevc_nals( const void *a, const void *b )
++{
++    const struct hevc_nal *left = a, *right = b;
++    if (left->size != right->size) return left->size - right->size;
++    return memcmp( left->data, right->data, left->size );
++}
++
++static int insert_hevc_config( AVPacket *pkt, const AVCodecParameters *par )
++{
++    int size = par->extradata_size, aud = 0, src, dst, count = 0, ret;
++    struct hevc_nal nal, *headers = NULL;
++
++    if (!size) return 0;
++    if (pkt->size >= 6 && ((pkt->data[4] >> 1) & 63) == 35) /* access unit delimiter */
++        aud = annexb_nal_size( pkt->data, pkt->size );
++
++    /* Put the full configuration after the AUD, including on non-IRAP input. The stock
++     * filter normally puts it there on IRAP already. */
++    if (size > pkt->size - aud || memcmp( pkt->data + aud, par->extradata, size ))
++    {
++        if ((ret = av_grow_packet( pkt, size )) < 0) return ret;
++        memmove( pkt->data + aud + size, pkt->data + aud, pkt->size - size - aud );
++        memcpy( pkt->data + aud, par->extradata, size );
++    }
++    src = dst = aud + size;
++    if (pkt->size - src < 6 || ((pkt->data[src + 4] >> 1) & 63) < 32) return 0;
++
++    /* Keep distinct in-band headers, but remove copies of configuration NALs before
++     * the first slice. Index by length and contents to avoid a quadratic scan. */
++    for (int i = 0; i < size; i += nal.size)
++    {
++        nal.data = par->extradata + i;
++        nal.size = annexb_nal_size( nal.data, size - i );
++        if (!av_dynarray2_add( (void **)&headers, &count, sizeof(nal), (const uint8_t *)&nal ))
++            return AVERROR(ENOMEM);
++    }
++    qsort( headers, count, sizeof(nal), compare_hevc_nals );
++    while (pkt->size - src >= 6 && ((pkt->data[src + 4] >> 1) & 63) >= 32)
++    {
++        nal.data = pkt->data + src;
++        nal.size = annexb_nal_size( nal.data, pkt->size - src );
++        if (!bsearch( &nal, headers, count, sizeof(nal), compare_hevc_nals ))
++        {
++            if (src != dst) memmove( pkt->data + dst, nal.data, nal.size );
++            dst += nal.size;
++        }
++        src += nal.size;
++    }
++    av_free( headers );
++    if (src != dst)
++    {
++        memmove( pkt->data + dst, pkt->data + src, pkt->size - src );
++        av_shrink_packet( pkt, pkt->size - (src - dst) );
++    }
++    return 0;
++}
++
++static BOOL change_hevc_config( struct stream *stream, AVPacket *packet )
++{
++    AVBSFContext *filter = NULL;
++    AVPacket *trial = NULL;
++    size_t size;
++    const uint8_t *config = av_packet_get_side_data( packet, AV_PKT_DATA_NEW_EXTRADATA, &size );
++    int ret;
++
++    if (!config) return FALSE;
++    if ((ret = create_hls_hevc_filter( stream->filter->par_in, config, size, &filter )) < 0) goto failed;
++    if (!(trial = av_packet_clone( packet )))
++    {
++        ret = AVERROR(ENOMEM);
++        goto failed;
++    }
++    if ((ret = av_bsf_send_packet( filter, trial )) < 0
++            || (ret = av_bsf_receive_packet( filter, trial )) < 0
++            || (ret = insert_hevc_config( trial, filter->par_out )) < 0) goto failed;
++
++    /* The previous filter was drained before av_read_frame(). Commit only after the first
++     * converted packet is ready. demuxer_read() can now cache that exact packet for retries. */
++    av_bsf_free( &stream->filter );
++    stream->filter = filter;
++    av_packet_unref( packet );
++    av_packet_move_ref( packet, trial );
++    av_packet_free( &trial );
++    return TRUE;
++failed:
++    if (!stream->warned_hevc_config)
++    {
++        WARN( "Keeping previous HEVC configuration after failed update, error %s.\n", debugstr_averr( ret ) );
++        stream->warned_hevc_config = TRUE;
++    }
++    av_packet_free( &trial );
++    av_bsf_free( &filter );
++    return FALSE;
++}
++
+ static NTSTATUS demuxer_create_streams( struct demuxer *demuxer )
+ {
+     UINT i;
+@@ -847,6 +1021,16 @@
+                 continue;
+             }
+         }
++        else if (uses_hls_hvcc( demuxer->ctx, par ))
++        {
++            if (create_hls_hevc_filter( par, par->extradata, par->extradata_size, &stream->filter ) >= 0
++                    && (stream->hevc_type = avcodec_parameters_alloc())
++                    && avcodec_parameters_copy( stream->hevc_type, stream->filter->par_out ) >= 0)
++                continue;
++            WARN( "Could not initialize HLS HEVC conversion, keeping the original sample format.\n" );
++            avcodec_parameters_free( &stream->hevc_type );
++            av_bsf_free( &stream->filter );
++        }
+         else if (par->codec_id == AV_CODEC_ID_VC1 && demuxer->ctx->iformat &&
+                  strstr( demuxer->ctx->iformat->name, "asf" ))
+         {
+@@ -1334,6 +1518,7 @@
+         for (UINT j = 0; j < i; j++)
+         {
+             av_bsf_free( &demuxer->streams[j].filter );
++            avcodec_parameters_free( &demuxer->streams[j].hevc_type );
+         }
+     }
+     free( demuxer->streams );
+@@ -1355,6 +1540,7 @@
+     for (i = 0; i < demuxer->stream_count; i++)
+     {
+         av_bsf_free( &demuxer->streams[i].filter );
++        avcodec_parameters_free( &demuxer->streams[i].hevc_type );
+     }
+     demuxer_free_context( demuxer );
+     free( demuxer->streams );
+@@ -1477,6 +1663,7 @@
+             if (!ret)
+             {
+                 stream = demuxer->streams + (*packet)->stream_index;
++                if (stream->hevc_type && change_hevc_config( stream, *packet )) return STATUS_SUCCESS;
+                 ret = av_bsf_send_packet( stream->filter, (*packet) );
+                 input_error = FALSE;
+                 if (ret < 0) WARN( "Failed to send packet to filter, error %s; stream=%u eos=%u "
+@@ -1799,7 +1986,8 @@
+ 
+     if (params->stream >= demuxer->stream_count) return STATUS_INVALID_PARAMETER;
+     stream = demuxer->ctx->streams[params->stream];
+-    par = demuxer->streams[params->stream].filter->par_out;
++    par = demuxer->streams[params->stream].hevc_type;
++    if (!par) par = demuxer->streams[params->stream].filter->par_out;
+ 
+     TRACE( "demuxer %p, stream %u, stream %p, index %u\n", demuxer, params->stream, stream, stream->index );
+     if (par->codec_type == AVMEDIA_TYPE_VIDEO)

@@ -1,0 +1,63 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P19] mf: detach the presentation clock only from sinks the session clocked
+
+0006 ("mf retain session lifecycle and demand accounting") makes
+session_clear_presentation() call IMFMediaSink_SetPresentationClock(sink,
+NULL) on every sink of the presentation. A sink gets the session's clock
+only when the presentation starts (session_set_presentation_clock(), once
+the sources have started), so every clear-current SetTopology() and
+Shutdown() of a presentation that never started also calls
+SetPresentationClock(NULL) on sinks that were never clocked. Wine's mf
+test test_media_session_events() never starts a presentation with its test
+sink, and that sink fails the test on a SetPresentationClock it does not
+expect (tests/mf.c, "unexpected call
+test_media_sink_SetPresentationClock", 7 times per run on x86_64 and on
+i386 without this change, 0 times with stock GE-Proton11-16). For an
+application that gives the session its own IMFMediaSink the call is real:
+a sink that uses the pointer without a NULL check crashes, and the sample
+grabber passes it on to the application's OnSetPresentationClock().
+
+struct media_sink now records in clock_set that the session's
+SetPresentationClock(sink, clock) succeeded, and
+session_clear_presentation() detaches the clock only from a sink that has
+it, clearing the flag. A started sink is detached as before, so 0006's
+purpose (the session detaches the clock it attached) is kept. A sink whose
+SetPresentationClock(clock) failed holds no clock from the session and is
+not called again.
+
+The sinks a media engine uses (the audio renderer, the engine's video
+frame sink, EVR) treat SetPresentationClock(NULL) without a clock as a
+no-op, so for them only the call goes away.
+
+---
+diff --git a/dlls/mf/session.c b/dlls/mf/session.c
+--- a/dlls/mf/session.c
++++ b/dlls/mf/session.c
+@@ -162,6 +162,7 @@
+     IMFMediaSinkPreroll *preroll;
+     IMFMediaEventGenerator *event_generator;
+     BOOL finalized;
++    BOOL clock_set;
+ };
+ 
+ struct event_entry
+@@ -966,8 +967,9 @@
+ 
+         if (sink->sink)
+         {
+-            if (FAILED(hr = IMFMediaSink_SetPresentationClock(sink->sink, NULL)))
++            if (sink->clock_set && FAILED(hr = IMFMediaSink_SetPresentationClock(sink->sink, NULL)))
+                 WARN("Failed to detach presentation clock from sink %p, hr %#lx.\n", sink->sink, hr);
++            sink->clock_set = FALSE;
+             IMFMediaSink_Release(sink->sink);
+         }
+         if (sink->preroll)
+@@ -1797,6 +1799,8 @@
+ 
+             if (FAILED(hr = IMFMediaSink_SetPresentationClock(sink->sink, session->clock)))
+                 WARN("Failed to set presentation clock for the sink, hr %#lx.\n", hr);
++            else
++                sink->clock_set = TRUE;
+         }
+ 
+         LIST_FOR_EACH_ENTRY(node, &session->presentation.nodes, struct topo_node, entry)

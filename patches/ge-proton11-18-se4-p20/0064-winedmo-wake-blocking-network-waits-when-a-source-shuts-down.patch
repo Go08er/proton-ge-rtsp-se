@@ -1,0 +1,346 @@
+Subject: [SE4-P13] winedmo: wake FFmpeg's blocking network waits when a source shuts down
+
+IMFMediaSource::Shutdown() on a network source sets the demuxer's cancelled
+flag and then waits for the demux thread. The thread is blocked inside
+FFmpeg, which looks at the flag only when it next checks its interrupt
+callback: a poll() of at most 100 ms (it returns earlier only when data
+arrives, so on a flowing live stream the wait is the time to the next packet,
+on a quiet or stalled one up to 100 ms), or a 100 ms sleep in the live HLS
+playlist wait and the HTTP reconnect delay. The call a game makes on its main
+thread therefore blocks for that long.
+
+Depends on the FFmpeg patch "avformat/network: let a per-thread wake fd end
+blocking waits" (avformat_set_thread_wake_fd()).
+
+Each direct-URL demuxer (HTTP, HLS, RTSP) now owns a non-blocking pipe. A new
+unix call, winedmo_demuxer_abort(), stores the cancelled flag, marks the
+demuxer terminal and writes one byte to the pipe; the flag comes first, so a
+woken wait finds the interrupt set and returns AVERROR_EXIT, the status the
+existing cancellation path already handles. The pipe is level triggered and is
+never drained, so a thread that was between its interrupt check and its poll
+is woken too. Every unix entry that can block in FFmpeg for the demuxer
+(demuxer_read, demuxer_seek, and the close in demuxer_free_context()) installs
+the pipe's read end as the thread's wake fd for the duration of the call and
+clears it afterwards; a missed entry only means the wait is not woken.
+
+media_source_Shutdown() and the failed-construction path call
+winedmo_demuxer_abort() instead of set_cancelled(TRUE). The seek path keeps
+set_cancelled(), whose FALSE (seek recovery) is ignored once a demuxer has
+been aborted. The pipe is closed after avformat_close_input() in
+demuxer_destroy() and on the failed-create path. If the pipe cannot be
+created the demuxer works as before. Local-file demuxers get no pipe.
+
+Shutdown still joins the demux thread and destroys the demuxer, so the
+source's resources are released on return as before; only the wait for the
+blocked read is shortened.
+
+---
+diff --git a/dlls/winedmo/main.c b/dlls/winedmo/main.c
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -509,6 +509,17 @@ NTSTATUS CDECL winedmo_demuxer_set_cancelled( struct winedmo_demuxer demuxer, BO
+     return status;
+ }
+ 
++NTSTATUS CDECL winedmo_demuxer_abort( struct winedmo_demuxer demuxer )
++{
++    struct demuxer_abort_params params = {.demuxer = demuxer};
++    NTSTATUS status;
++
++    if (!demuxer.handle) return STATUS_SUCCESS;
++    if ((status = UNIX_CALL( demuxer_abort, &params )))
++        WARN( "demuxer_abort failed, status %#lx\n", status );
++    return status;
++}
++
+ NTSTATUS CDECL winedmo_demuxer_get_flags( struct winedmo_demuxer demuxer, UINT32 *flags )
+ {
+     struct demuxer_get_flags_params params = {.demuxer = demuxer};
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -2989,7 +2989,7 @@ static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
+     /* Signal demux thread and all waiting stream queues to unblock. */
+     source->demux_thread_shutdown = true;
+     source->read_flushing = TRUE;
+-    winedmo_demuxer_set_cancelled(source->demuxer, TRUE);
++    winedmo_demuxer_abort(source->demuxer);
+ 
+     for (unsigned int i = 0; i < source->stream_count; i++)
+     {
+@@ -3251,7 +3251,7 @@ fail:
+         media_source_begin_demux_transition(object);
+         object->demux_thread_shutdown = true;
+         object->read_flushing = true;
+-        winedmo_demuxer_set_cancelled(object->demuxer, TRUE);
++        winedmo_demuxer_abort(object->demuxer);
+         WaitForSingleObject(object->demux_thread, INFINITE);
+         CloseHandle(object->demux_thread);
+         object->demux_thread = NULL;
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -24,7 +24,9 @@
+ #include "unix_private.h"
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <strings.h>
++#include <unistd.h>
+ 
+ #include "wine/debug.h"
+ 
+@@ -105,6 +107,9 @@ struct demuxer
+     INT64 io_timeout;
+     int cancelled;
+     INT64 deadline;
++    /* Direct URLs only: a non-blocking pipe whose read end FFmpeg's blocking waits also watch (see demuxer_abort()). */
++    int wake[2];
++    int terminal;
+ 
+     AVPacket *last_packet; /* last read packet */
+     struct stream *last_stream; /* last read packet stream */
+@@ -127,6 +132,33 @@ static int demuxer_interrupt_callback( void *opaque )
+     return deadline && av_gettime_relative() >= deadline;
+ }
+ 
++static void demuxer_wake_init( struct demuxer *demuxer )
++{
++    int fds[2];
++
++    /* Without a pipe the demuxer still works; a cancel is then noticed only when FFmpeg next checks the interrupt callback. */
++    if (pipe2( fds, O_CLOEXEC | O_NONBLOCK )) WARN( "Failed to create the wake-up pipe, errno %d.\n", errno );
++    else demuxer->wake[0] = fds[0], demuxer->wake[1] = fds[1];
++}
++
++static void demuxer_wake_close( struct demuxer *demuxer )
++{
++    if (demuxer->wake[0] >= 0) close( demuxer->wake[0] );
++    if (demuxer->wake[1] >= 0) close( demuxer->wake[1] );
++    demuxer->wake[0] = demuxer->wake[1] = -1;
++}
++
++/* FFmpeg's wake fd is a per-thread attribute: install it on every thread while it is inside FFmpeg for this demuxer. */
++static void demuxer_enter_ffmpeg( struct demuxer *demuxer )
++{
++    if (demuxer->wake[0] >= 0) avformat_set_thread_wake_fd( demuxer->wake[0] );
++}
++
++static void demuxer_leave_ffmpeg( struct demuxer *demuxer )
++{
++    if (demuxer->wake[0] >= 0) avformat_set_thread_wake_fd( -1 );
++}
++
+ static void demuxer_set_deadline( struct demuxer *demuxer, INT64 timeout )
+ {
+     INT64 deadline = timeout ? av_gettime_relative() + timeout : 0;
+@@ -1234,7 +1266,9 @@ static void demuxer_free_context( struct demuxer *demuxer )
+         /* Do not renew an expired open/probe deadline during failure cleanup. */
+         if (demuxer->io_timeout && !__atomic_load_n( &demuxer->deadline, __ATOMIC_RELAXED ))
+             demuxer_set_deadline( demuxer, demuxer->io_timeout );
++        demuxer_enter_ffmpeg( demuxer );
+         avformat_close_input( &demuxer->ctx );
++        demuxer_leave_ffmpeg( demuxer );
+     }
+     else
+     {
+@@ -1269,6 +1303,7 @@ NTSTATUS demuxer_create( void *arg )
+     if (!(demuxer = calloc( 1, sizeof(*demuxer) ))) return STATUS_NO_MEMORY;
+     demuxer->stream_context = params->context;
+     demuxer->hls_timestamp_base = AV_NOPTS_VALUE;
++    demuxer->wake[0] = demuxer->wake[1] = -1;
+ 
+     if (!(demuxer->ctx = avformat_alloc_context())) goto failed;
+     if (is_http_url( params->url ))
+@@ -1301,6 +1336,7 @@ NTSTATUS demuxer_create( void *arg )
+         if (av_dict_set( &options, "seg_format_options",
+                         "format_whitelist=mpegts,mov,aac,ac3,eac3,mp3,webvtt,wav,flac,ogg,matroska", 0 ) < 0) goto failed;
+         demuxer->direct_url = TRUE;
++        demuxer_wake_init( demuxer );
+         demuxer->require_avio_seek = TRUE;
+         demuxer->io_timeout = HTTP_IO_TIMEOUT_US;
+         /* The packet deadline bounds a stall including FFmpeg's reconnects. */
+@@ -1398,6 +1434,7 @@ NTSTATUS demuxer_create( void *arg )
+             av_dict_set_int( &options, "tls_verify", 1, 0 ) < 0) goto failed;
+ 
+         demuxer->direct_url = TRUE;
++        demuxer_wake_init( demuxer );
+         demuxer->io_timeout = RTSP_IO_TIMEOUT_US;
+         demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
+         demuxer->ctx->interrupt_callback.opaque = demuxer;
+@@ -1509,6 +1546,7 @@ failed:
+     free( direct_url );
+     i = demuxer->stream_count;
+     demuxer_free_context( demuxer );
++    demuxer_wake_close( demuxer );
+     /* Report a cancellation or timeout, including one hit during cleanup. */
+     if (demuxer->direct_url && demuxer_interrupt_callback( demuxer ))
+         failure_status = __atomic_load_n( &demuxer->cancelled, __ATOMIC_ACQUIRE )
+@@ -1543,6 +1581,7 @@ NTSTATUS demuxer_destroy( void *arg )
+         avcodec_parameters_free( &demuxer->streams[i].hevc_type );
+     }
+     demuxer_free_context( demuxer );
++    demuxer_wake_close( demuxer );
+     free( demuxer->streams );
+     free( demuxer );
+ 
+@@ -1556,7 +1595,27 @@ NTSTATUS demuxer_set_cancelled( void *arg )
+     struct demuxer *demuxer = get_demuxer( params->demuxer );
+ 
+     if (!demuxer) return STATUS_INVALID_HANDLE;
+-    __atomic_store_n( &demuxer->cancelled, !!params->cancelled, __ATOMIC_RELEASE );
++    /* An aborted demuxer stays cancelled: its wake-up pipe is never drained. */
++    if (!__atomic_load_n( &demuxer->terminal, __ATOMIC_ACQUIRE ))
++        __atomic_store_n( &demuxer->cancelled, !!params->cancelled, __ATOMIC_RELEASE );
++    return STATUS_SUCCESS;
++}
++
++/* Terminal cancel: set the flag the interrupt callback reports, then wake every blocking wait of FFmpeg's network code
++ * (a poll of up to 100 ms or a sleep of that length), which otherwise returns only when data arrives or at its next tick.
++ * The flag is stored first, so a thread woken by the byte sees AVERROR_EXIT with the interrupt set, and the pipe stays
++ * readable, so a thread that was between its interrupt check and its poll is woken too. */
++NTSTATUS demuxer_abort( void *arg )
++{
++    struct demuxer_abort_params *params = arg;
++    struct demuxer *demuxer = get_demuxer( params->demuxer );
++    char byte = 1;
++
++    if (!demuxer) return STATUS_INVALID_HANDLE;
++    __atomic_store_n( &demuxer->terminal, 1, __ATOMIC_RELEASE );
++    __atomic_store_n( &demuxer->cancelled, 1, __ATOMIC_RELEASE );
++    if (demuxer->wake[1] >= 0 && write( demuxer->wake[1], &byte, 1 ) < 0 && errno != EAGAIN)
++        WARN( "Failed to write the wake-up pipe, errno %d.\n", errno );
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1704,7 +1763,7 @@ static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packe
+     return STATUS_CONNECTION_DISCONNECTED;
+ }
+ 
+-NTSTATUS demuxer_read( void *arg )
++static NTSTATUS demuxer_read_impl( void *arg )
+ {
+     struct demuxer_read_params *params = arg;
+     struct demuxer *demuxer = get_demuxer( params->demuxer );
+@@ -1789,6 +1848,18 @@ NTSTATUS demuxer_read( void *arg )
+     return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS demuxer_read( void *arg )
++{
++    struct demuxer_read_params *params = arg;
++    struct demuxer *demuxer = get_demuxer( params->demuxer );
++    NTSTATUS status;
++
++    if (demuxer) demuxer_enter_ffmpeg( demuxer );
++    status = demuxer_read_impl( arg );
++    if (demuxer) demuxer_leave_ffmpeg( demuxer );
++    return status;
++}
++
+ static int demuxer_seek_anchor( const struct demuxer *demuxer, int64_t timestamp )
+ {
+     AVFormatContext *ctx = demuxer->ctx;
+@@ -1821,7 +1892,7 @@ static int demuxer_seek_anchor( const struct demuxer *demuxer, int64_t timestamp
+     return best == original ? -1 : best;
+ }
+ 
+-NTSTATUS demuxer_seek( void *arg )
++static NTSTATUS demuxer_seek_impl( void *arg )
+ {
+     struct demuxer_seek_params *params = arg;
+     struct demuxer *demuxer = get_demuxer( params->demuxer );
+@@ -1936,6 +2007,18 @@ done:
+     return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS demuxer_seek( void *arg )
++{
++    struct demuxer_seek_params *params = arg;
++    struct demuxer *demuxer = get_demuxer( params->demuxer );
++    NTSTATUS status;
++
++    if (demuxer) demuxer_enter_ffmpeg( demuxer );
++    status = demuxer_seek_impl( arg );
++    if (demuxer) demuxer_leave_ffmpeg( demuxer );
++    return status;
++}
++
+ NTSTATUS demuxer_stream_lang( void *arg )
+ {
+     struct demuxer_stream_lang_params *params = arg;
+diff --git a/dlls/winedmo/unix_private.h b/dlls/winedmo/unix_private.h
+--- a/dlls/winedmo/unix_private.h
++++ b/dlls/winedmo/unix_private.h
+@@ -75,6 +75,7 @@ extern NTSTATUS demuxer_check( void * );
+ extern NTSTATUS demuxer_create( void * );
+ extern NTSTATUS demuxer_destroy( void * );
+ extern NTSTATUS demuxer_set_cancelled( void * );
++extern NTSTATUS demuxer_abort( void * );
+ extern NTSTATUS demuxer_get_flags( void * );
+ extern NTSTATUS demuxer_read( void * );
+ extern NTSTATUS demuxer_seek( void * );
+diff --git a/dlls/winedmo/unixlib.c b/dlls/winedmo/unixlib.c
+--- a/dlls/winedmo/unixlib.c
++++ b/dlls/winedmo/unixlib.c
+@@ -190,6 +190,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+     X( demuxer_create ),
+     X( demuxer_destroy ),
+     X( demuxer_set_cancelled ),
++    X( demuxer_abort ),
+     X( demuxer_get_flags ),
+     X( demuxer_read ),
+     X( demuxer_seek ),
+@@ -272,6 +273,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     X64( demuxer_create ),
+     X64( demuxer_destroy ),
+     X( demuxer_set_cancelled ),
++    X( demuxer_abort ),
+     X( demuxer_get_flags ),
+     X( demuxer_read ),
+     X( demuxer_seek ),
+diff --git a/dlls/winedmo/unixlib.h b/dlls/winedmo/unixlib.h
+--- a/dlls/winedmo/unixlib.h
++++ b/dlls/winedmo/unixlib.h
+@@ -126,6 +126,11 @@ struct demuxer_set_cancelled_params
+     UINT32 cancelled;
+ };
+ 
++struct demuxer_abort_params
++{
++    struct winedmo_demuxer demuxer;
++};
++
+ struct demuxer_get_flags_params
+ {
+     struct winedmo_demuxer demuxer;
+@@ -290,6 +295,7 @@ enum unix_funcs
+     unix_demuxer_create,
+     unix_demuxer_destroy,
+     unix_demuxer_set_cancelled,
++    unix_demuxer_abort,
+     unix_demuxer_get_flags,
+     unix_demuxer_read,
+     unix_demuxer_seek,
+diff --git a/dlls/winedmo/winedmo.spec b/dlls/winedmo/winedmo.spec
+--- a/dlls/winedmo/winedmo.spec
++++ b/dlls/winedmo/winedmo.spec
+@@ -6,6 +6,7 @@
+ @ cdecl winedmo_demuxer_create(wstr ptr int64 ptr ptr ptr ptr)
+ @ cdecl winedmo_demuxer_destroy(ptr)
+ @ cdecl winedmo_demuxer_set_cancelled(int64 long)
++@ cdecl winedmo_demuxer_abort(int64)
+ @ cdecl winedmo_demuxer_get_flags(int64 ptr)
+ @ cdecl winedmo_demuxer_read(int64 ptr ptr ptr)
+ @ cdecl winedmo_demuxer_seek(int64 int64)
+diff --git a/include/wine/winedmo.h b/include/wine/winedmo.h
+--- a/include/wine/winedmo.h
++++ b/include/wine/winedmo.h
+@@ -69,6 +69,7 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
+                                        UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer );
+ NTSTATUS CDECL winedmo_demuxer_destroy( struct winedmo_demuxer *demuxer );
+ NTSTATUS CDECL winedmo_demuxer_set_cancelled( struct winedmo_demuxer demuxer, BOOL cancelled );
++NTSTATUS CDECL winedmo_demuxer_abort( struct winedmo_demuxer demuxer );
+ NTSTATUS CDECL winedmo_demuxer_get_flags( struct winedmo_demuxer demuxer, UINT32 *flags );
+ NTSTATUS CDECL winedmo_demuxer_get_origin( struct winedmo_demuxer demuxer,
+                                            struct wine_mf_presentation_origin *origin );

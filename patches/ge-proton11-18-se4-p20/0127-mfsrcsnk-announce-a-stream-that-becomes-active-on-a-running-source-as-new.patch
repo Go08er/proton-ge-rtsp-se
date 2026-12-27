@@ -1,0 +1,61 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfsrcsnk: announce a stream that becomes active on a running source as new
+
+media_source_start() clears the active flag of every stream and sets it
+again from the presentation descriptor before media_stream_start()
+chooses the stream event. That choice then reads the new selection, so
+on a running or paused source every selected stream is announced with
+MEUpdatedStream, including a stream that was not active before.
+
+The source reader binds a stream only on MENewStream. A stream selected
+after playback has started, for example audio enabled after a silent
+preview, was never bound: its asynchronous reads got no sample and no
+callback, a synchronous read did not return, and the track stayed
+silent.
+
+Keep each stream's previous state while the selection is rewritten, and
+announce a stream that was not active before with MENewStream, as a
+stopped source already does for every selected stream. On a running or
+paused source a stream that stays selected still gets MEUpdatedStream,
+so a Start() that does not change the selection sends the same events
+as before.
+
+---
+diff --git a/dlls/mfsrcsnk/media_source.c b/dlls/mfsrcsnk/media_source.c
+--- a/dlls/mfsrcsnk/media_source.c
++++ b/dlls/mfsrcsnk/media_source.c
+@@ -303,6 +303,7 @@
+     struct list tokens;
+ 
+     BOOL active;
++    BOOL was_active; /* whether the stream was active before the Start() being applied */
+     BOOL eos;
+     BOOL thin;
+     BOOL pending_thin;
+@@ -481,7 +482,6 @@
+ {
+     struct media_source *source = media_source_from_IMFMediaSource(stream->source);
+     BOOL starting = source->state == SOURCE_STOPPED, seeking = !starting && position->vt != VT_EMPTY;
+-    BOOL was_active = !starting && stream->active;
+ 
+     TRACE("stream %p, index %u, position %s\n", stream, index, debugstr_propvar(position));
+ 
+@@ -493,7 +493,7 @@
+ 
+     if (stream->active)
+     {
+-        queue_media_event_object(source->queue, was_active ? MEUpdatedStream : MENewStream,
++        queue_media_event_object(source->queue, stream->was_active ? MEUpdatedStream : MENewStream,
+                 (IUnknown *)&stream->IMFMediaStream_iface);
+         queue_media_event_value(stream->queue, seeking ? MEStreamSeeked : MEStreamStarted, position);
+     }
+@@ -546,6 +546,9 @@
+         struct media_stream *stream = source->streams[i];
+         if (position->vt != VT_EMPTY)
+             stream->eos = FALSE;
++        /* Keep the previous selection: a stream that becomes active on a running or paused
++         * source is new to the client and is announced with MENewStream, not MEUpdatedStream. */
++        stream->was_active = !starting && stream->active;
+         stream->active = FALSE;
+     }
+ 

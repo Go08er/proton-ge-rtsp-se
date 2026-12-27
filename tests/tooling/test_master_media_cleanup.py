@@ -61,7 +61,7 @@ class MediaCleanupTests(unittest.TestCase):
         updates = {'PIN_GE_MEDIA_CLEANUP_MANIFEST': 'config/cleanup.tsv',
                    'PIN_GE_MEDIA_CLEANUP_MANIFEST_SHA256': sha(self.manifest),
                    'PIN_SOURCE_COMMIT': self.commit}
-        lines = (ROOT / 'config/ge-proton11-6-se2-p7.env').read_text().splitlines()
+        lines = (ROOT / 'config/ge-proton11-19-se4-p20.env').read_text().splitlines()
         self.config.write_text('\n'.join(
             line.split('=', 1)[0] + '=' + updates[line.split('=', 1)[0]]
             if line.split('=', 1)[0] in updates else line for line in lines) + '\n')

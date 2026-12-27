@@ -7,8 +7,9 @@ capabilities comparable to the GStreamer-based path. This is a development
 goal, not a claim of complete parity. Support for other games is not the
 project's focus, and no second media backend is added.
 
-The project's patchset was developed by GPT-6 Astra under human-maintainer
-direction, retaining credited upstream contributions.
+The project's patchset was developed by GPT-6.3 Astra, Gemini Neon, and Claude
+Opus 5.5 and 5.6 under human-maintainer direction, retaining credited upstream
+contributions.
 
 > **Experimental: for users experienced with Proton debugging only.**
 > This is not an official Valve or GloriousEggroll release. Keep a known-good
@@ -29,6 +30,8 @@ direction, retaining credited upstream contributions.
   the bundled Discord RPC bridge, subject to each release's documented build
   options. A separate host Steam-wrapper script is not installed or managed
   by this project.
+- RTMP and RTMPS live streams, and HLS streams with several qualities played
+  as one quality, in the SE4-P20 checkpoint on `main` (not in SE3).
 - Bounded opt-in diagnostics for investigating failures without broad media
   tracing. Logs must still be treated as private.
 
@@ -51,7 +54,7 @@ revision and apply the selected, ordered patches at the documented points in
 GE's preparation workflow. The upstream source is not duplicated in this
 checkout.
 
-[Browse the patches and their explanations](patches/README.md) for a
+[Browse SE3's patches and their explanations](patches/README.md) for a
 patch-by-patch overview. The [review and replay guide](docs/PATCHES.md)
 explains how to find the selected pin, follow application order, and
 distinguish release inputs from historical candidates. Exact versions,
@@ -60,16 +63,21 @@ documentation, not this overview.
 
 ## Development on main
 
-`main` carries an untagged development checkpoint, SE4-P13 (GE-Proton11-14
+`main` carries an untagged development checkpoint, SE4-P20 (GE-Proton11-19
 base), as source only: it is not tagged, has no binary and is not the final
-SE4. The latest release is SE3. See
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for what it contains, how to build
-it and its testing status.
+SE4. It replaces SE4-P13 (GE-Proton11-14 base) on `main`. The latest release
+is SE3. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for what it contains,
+its known issues and its testing status, and
+[docs/BUILDING.md](docs/BUILDING.md) for how to build it with
+`scripts/build-se4-p20.sh`. The finished package has been tested with test
+programs on one virtual machine without a graphics card, and in one short
+series of film starts on a laptop with real graphics cards; it has not been
+played in VRChat or any other game.
 
 ## Start here
 
 - [Release notes](RELEASE.md): exact build, changes and qualification.
-- [Patch index](patches/README.md): individual changes, explanations and code links.
+- [Patch index (SE3)](patches/README.md): individual changes, explanations and code links.
 - [Downloads and release history](https://github.com/Go08er/proton-ge-rtsp-se/releases).
 - [Installation and NixOS](docs/INSTALL.md).
 - [Build from source](docs/BUILDING.md).

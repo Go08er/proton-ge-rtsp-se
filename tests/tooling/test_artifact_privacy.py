@@ -25,6 +25,27 @@ MAC_HOME = "/" + "Users" + "/"
 RUNNER_HOME = UNIX_HOME + "runner"
 PDB = (RUNNER_HOME + "/work/superpower/superpower/src/Superpower/obj/Release/netstandard2.0/Superpower.pdb").encode()
 GOOD = b"synthetic-public-dependency\0" + PDB + b"\0"
+# GE-Proton11-16's template prefix: the head of its files/share/default_pfx/userdef.reg verbatim (the
+# .Default hive's Shell Folders; backslashes doubled as in every Wine .reg file). GE-Proton11-14 named
+# steamuser in the same lines.
+DEFAULT_REG = "files/share/default_pfx/userdef.reg"
+STOCK16_USERDEF = (
+    b"WINE REGISTRY Version 2\n"
+    rb";; All keys relative to REGISTRY\\User\\.Default" b"\n\n#arch=win64\n\n"
+    rb"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders] 1796087065" b"\n"
+    b"#time=1dd812fe8c2b62c\n"
+    rb'"Administrative Tools"="C:\\users\\Default\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"' b"\n"
+    rb'"AppData"="C:\\users\\Default\\AppData\\Roaming"' b"\n"
+    rb'"Desktop"="C:\\users\\Default\\Desktop"' b"\n"
+    rb'"{374DE290-123F-4565-9164-39C4925E467B}"="C:\\users\\Default\\Downloads"' b"\n"
+)
+DEFAULT_LINE = rb'"AppData"="C:\\users\\Default\\AppData\\Roaming"' b"\n"
+ENCODINGS = ["ascii", "utf-16-le", "utf-16-be"]
+NO_DEFAULT_ALLOWANCE = ("rel == DEFAULT_PROFILE_FILE:", "False:")
+
+
+def encoded(payload, encoding):
+    return payload.decode("ascii").encode(encoding)
 
 
 class ArtifactPrivacyTests(unittest.TestCase):
@@ -102,6 +123,70 @@ class ArtifactPrivacyTests(unittest.TestCase):
                    + b"C:\\users\\steamuser\\data\0C:\\users\\Public\\data\0")
         self.scan(True)
         self.scan(True, home=RUNNER_HOME)
+
+    def test_ge16_default_profile_is_allowed_in_the_exact_userdef_reg(self):
+        # Positive: GE-Proton11-16's form as bytes and in both UTF-16 forms the scan reads. Without the
+        # path-bound allowance the same fixture fails, so every form is really scanned (the GE-Proton11-16
+        # false positive of the dffa10a5 verifier).
+        self.assertEqual(SCAN.count(NO_DEFAULT_ALLOWANCE[0]), 1)
+        without = SCAN.replace(*NO_DEFAULT_ALLOWANCE)
+        for encoding in ENCODINGS:
+            with self.subTest(encoding=encoding):
+                path = self.write(DEFAULT_REG, encoded(STOCK16_USERDEF, encoding))
+                try:
+                    result = self.scan(True)
+                    self.assertNotIn(" 0 path-bound Default profile paths", result.stdout)
+                    if encoding == "ascii":
+                        self.assertIn(" 4 path-bound Default profile paths", result.stdout)
+                    result = self.scan(False, source=without)
+                    self.assertIn(DEFAULT_REG + ": absolute Windows user profile", result.stderr)
+                finally:
+                    path.unlink()
+
+    def test_default_profile_in_any_other_file_is_rejected(self):
+        self.write(DEFAULT_REG, STOCK16_USERDEF)
+        for other in ["files/share/default_pfx/system.reg", "files/share/default_pfx/user.reg",
+                      "files/share/default_pfx/userdef.reg.orig", "files/share/default_pfx/USERDEF.REG",
+                      "files/share/userdef.reg", "files/share/default_pfx/drive_c/userdef.reg",
+                      "userdef.reg", "files/lib/wine/x86_64-windows/shell32.dll"]:
+            for encoding in ENCODINGS:
+                with self.subTest(file=other, encoding=encoding):
+                    path = self.write(other, encoded(DEFAULT_LINE, encoding))
+                    try:
+                        result = self.scan(False)
+                        self.assertIn(other + ": absolute Windows user profile", result.stderr)
+                        self.assertNotIn(DEFAULT_REG + ":", result.stderr)
+                    finally:
+                        path.unlink()
+
+    def test_other_profile_names_in_userdef_reg_are_rejected(self):
+        for name in ["Defaultx", "Default1", "xDefault", "Default.private", "jane.doe", "private-person"]:
+            line = ('"Personal"="C:\\\\users\\\\%s\\\\Documents"\n' % name).encode()
+            for encoding in ENCODINGS:
+                with self.subTest(name=name, encoding=encoding):
+                    self.write(DEFAULT_REG, encoded(STOCK16_USERDEF + line, encoding))
+                    result = self.scan(False)
+                    self.assertIn(DEFAULT_REG + ": absolute Windows user profile", result.stderr)
+                    self.assertIn("users\\\\" + name, result.stderr)
+                    self.assertFalse([l for l in result.stderr.splitlines() if l.endswith("users\\\\Default")])
+
+    def test_unix_home_paths_in_userdef_reg_are_rejected(self):
+        for extra, kind in [(UNIX_HOME + "private-person/.wine", "absolute Unix home path"),
+                            (MAC_HOME + "private-person/Library", "absolute Unix home path"),
+                            ("/root/.wine/drive_c", "absolute Unix home path"),
+                            (UNIX_HOME + "local-builder/prefix", "exact builder HOME")]:
+            line = ('"Unix"="%s"\n' % extra).encode()
+            for encoding in ENCODINGS:
+                with self.subTest(extra=extra, encoding=encoding):
+                    self.write(DEFAULT_REG, encoded(STOCK16_USERDEF + line, encoding))
+                    result = self.scan(False)
+                    self.assertIn(DEFAULT_REG + ": " + kind, result.stderr)
+
+    def test_ge14_steamuser_userdef_reg_is_unchanged(self):
+        self.write(DEFAULT_REG, STOCK16_USERDEF.replace(b"Default\\", b"steamuser\\"))
+        result = self.scan(True)
+        self.assertIn(" 0 path-bound Default profile paths", result.stdout)
+        self.scan(True, source=SCAN.replace(*NO_DEFAULT_ALLOWANCE))
 
     def test_fixture_source_respects_existing_project_text_rule(self):
         preparation = (ROOT / "scripts/verify-preparation.sh").read_text()

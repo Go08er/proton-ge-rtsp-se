@@ -32,6 +32,12 @@ equal. Each bridge entry is a relative path mapped to `prepared_sha256`
 both complete source digests and the complete file/symlink/mode diff, allowing
 only its explicit 14 GE-generated paths. Do not carry old caches or backup
 files into that bridge, or copy a different candidate's C/header changes.
+`compiled_copy.py` makes that `src-wine`: the prepared tree with the contents of
+the 14 generated files. GE's own copy also holds leftovers of autoreconf; they
+are named and left out, and any other difference is an error.
+`write_identity.py` writes `identity.json` from the prepared tree, the copy,
+the pin and the state directory. `scripts/make-wine-receipt.sh` runs the whole
+sequence for a prepared source.
 
 Inside the same pinned, offline SDK, with the shared lock held and a bounded
 CPU/job budget, run the following against **fresh paths**. The host identity
@@ -47,7 +53,12 @@ python3 -B /gate/fresh_setup.py \
   --identity /identity.json --output /evidence/FRESH-RUN --jobs 4
 ```
 
-It creates four empty `/scratch/fresh-{red,green}-{x86_64,i386}` directories.
+`/scratch` stands for the scratch root as the container sees it. Mount it at
+the path of the GE build directory its `dst-*` libraries were copied from, and
+give that path to `--scratch-root`: the libraries' `.pc` files hold that path.
+`scripts/make-wine-receipt.sh` does so.
+
+It creates four empty `fresh-{red,green}-{x86_64,i386}` directories there.
 The red control removes **only** `wine/mforigin.h` from the copied include
 inventory, and must fail specifically at makedep's missing-header error on
 both architectures. Green restores the registration and freshly configures

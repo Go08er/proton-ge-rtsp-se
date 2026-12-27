@@ -1,0 +1,320 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [PATCH] avformat/hls, rtmpproto, tls_gnutls: skip empty playlists, keep cookies, report a clean RTMP close
+
+HLS:
+
+- An audio or video rendition whose playlist had no segments was never
+  opened, but the first read still went to its unopened context and the
+  process crashed. Such a playlist is now marked as broken and never
+  read. If it was the only source of audio, the open fails with
+  AVERROR_STREAM_NOT_FOUND, so that the caller can try again later
+  instead of playing without sound.
+- The input buffer of a subtitle playlist had no owner after the header
+  was read, and the buffer of the segment before was lost. There is now
+  one buffer, which is freed before the next one is set up.
+- With a playlist that the caller reads itself, cookies from the HTTP
+  responses were dropped. The new option cookies_from_requests, off by
+  default, keeps them for the requests that FFmpeg makes itself.
+
+RTMP:
+
+- Every failed read became EIO, so a server that closed the connection
+  after a whole message looked like a cut connection. With the new option
+  rtmp_eof_on_close, off by default, a close between two messages is the
+  end of the stream, if playing has started. For rtmps the server must
+  have sent close_notify. The new TLS option close_notify_eof checks
+  that, for GnuTLS only. Without it rtmps never reports a clean end.
+- With that option, the first error of a read is also returned by every
+  later read, so that a failed stream can't go on or end normally.
+
+This is not an upstream FFmpeg commit.
+---
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+index 53d5bb62473829c1a1400ba8426fe4a2f609339e..10462a3349ed9fe1cbe14e004e38af0fd9da3178 100644
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -121,7 +121,6 @@ struct init_codec_config {
+ struct playlist {
+     char url[MAX_URL_SIZE];
+     FFIOContext pb;
+-    uint8_t* read_buffer;
+     AVIOContext *input;
+     int input_read_done;
+     AVIOContext *input_next;
+@@ -248,6 +247,7 @@ typedef struct HLSContext {
+     char *allowed_segment_extensions;
+     int extension_picky;
+     int max_reload;
++    int cookies_from_requests;
+     int http_persistent;
+     int http_multiple;
+     int http_seekable;
+@@ -750,7 +750,7 @@ static int open_url(AVFormatContext *s, AVIOContext **pb, const char *url,
+         // update cookies on http response with setcookies.
+         char *new_cookies = NULL;
+ 
+-        if (!(s->flags & AVFMT_FLAG_CUSTOM_IO))
++        if (!(s->flags & AVFMT_FLAG_CUSTOM_IO) || (c->cookies_from_requests && ffio_geturlcontext(*pb)))
+             av_opt_get(*pb, "cookies", AV_OPT_SEARCH_CHILDREN, (uint8_t**)&new_cookies);
+ 
+         if (new_cookies)
+@@ -1988,19 +1988,22 @@ static int init_subtitle_context(struct playlist *pls)
+     HLSContext *c = pls->parent->priv_data;
+     const AVInputFormat *in_fmt;
+     AVDictionary *opts = NULL;
++    uint8_t *buffer;
+     int ret;
+ 
+     if (!(pls->ctx = avformat_alloc_context()))
+         return AVERROR(ENOMEM);
+ 
+-    pls->read_buffer = av_malloc(INITIAL_BUFFER_SIZE);
+-    if (!pls->read_buffer) {
++    buffer = av_malloc(INITIAL_BUFFER_SIZE);
++    if (!buffer) {
+         avformat_free_context(pls->ctx);
+         pls->ctx = NULL;
+         return AVERROR(ENOMEM);
+     }
+ 
+-    ffio_init_context(&pls->pb, pls->read_buffer, INITIAL_BUFFER_SIZE, 0, pls,
++    /* The previous subtitle context is closed. Its custom AVIO buffer is ours. */
++    av_freep(&pls->pb.pub.buffer);
++    ffio_init_context(&pls->pb, buffer, INITIAL_BUFFER_SIZE, 0, pls,
+                       read_data_subtitle_segment, NULL, NULL);
+     pls->pb.pub.seekable = 0;
+     pls->ctx->pb       = &pls->pb.pub;
+@@ -2352,6 +2355,7 @@ static int hls_read_header(AVFormatContext *s)
+     HLSContext *c = s->priv_data;
+     int ret = 0, i;
+     int64_t highest_cur_seq_no = 0;
++    int empty_audio = 0;
+ 
+     c->ctx                = s;
+     c->interrupt_callback = &s->interrupt_callback;
+@@ -2450,12 +2454,20 @@ static int hls_read_header(AVFormatContext *s)
+         char *url;
+         AVDictionary *options = NULL;
+         struct segment *seg = NULL;
++        uint8_t *buffer;
+ 
+         if (!(pls->ctx = avformat_alloc_context()))
+             return AVERROR(ENOMEM);
+ 
+-        if (pls->n_segments == 0)
++        if (pls->n_segments == 0) {
++            /* Never opened, so it must never be read. */
++            if (!pls->broken && pls->n_renditions > 0 &&
++                pls->renditions[0]->type == AVMEDIA_TYPE_AUDIO)
++                empty_audio = 1;
++            if (!pls->is_subtitle)
++                pls->broken = 1;
+             continue;
++        }
+ 
+         pls->index  = i;
+         pls->needed = 1;
+@@ -2473,19 +2485,21 @@ static int hls_read_header(AVFormatContext *s)
+             pls->cur_seq_no = highest_cur_seq_no;
+         }
+ 
+-        pls->read_buffer = av_malloc(INITIAL_BUFFER_SIZE);
+-        if (!pls->read_buffer){
++        if (pls->is_subtitle)
++            buffer = (uint8_t *)av_strdup("WEBVTT\n");
++        else
++            buffer = av_malloc(INITIAL_BUFFER_SIZE);
++        if (!buffer) {
+             avformat_free_context(pls->ctx);
+             pls->ctx = NULL;
+             return AVERROR(ENOMEM);
+         }
+ 
+         if (pls->is_subtitle)
+-            ffio_init_context(&pls->pb, (unsigned char*)av_strdup("WEBVTT\n"), (int)strlen("WEBVTT\n"), 0, pls,
+-                                       NULL, NULL, NULL);
++            ffio_init_context(&pls->pb, buffer, sizeof("WEBVTT\n") - 1, 0, pls, NULL, NULL, NULL);
+         else
+-            ffio_init_context(&pls->pb, pls->read_buffer, INITIAL_BUFFER_SIZE, 0, pls,
+-                                        read_data_continuous, NULL, NULL);
++            ffio_init_context(&pls->pb, buffer, INITIAL_BUFFER_SIZE, 0, pls,
++                              read_data_continuous, NULL, NULL);
+ 
+         /*
+          * If encryption scheme is SAMPLE-AES, try to read  ID3 tags of
+@@ -2643,6 +2657,17 @@ static int hls_read_header(AVFormatContext *s)
+         add_metadata_from_renditions(s, pls, AVMEDIA_TYPE_SUBTITLE);
+     }
+ 
++    /* Without any other audio, playing would stay silent: the empty
++     * rendition is never read, even once it has segments. Fail, so that
++     * a later open can find the audio. */
++    for (i = 0; empty_audio && i < s->nb_streams; i++)
++        if (s->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
++            empty_audio = 0;
++    if (empty_audio) {
++        av_log(s, AV_LOG_ERROR, "Audio rendition has no segments and there is no other audio\n");
++        return AVERROR_STREAM_NOT_FOUND;
++    }
++
+     update_noheader_flag(s);
+     c->all_playlists_finished = hls_all_playlists_finished(c);
+ 
+@@ -3072,6 +3097,8 @@ static const AVOption hls_options[] = {
+         OFFSET(max_reload), AV_OPT_TYPE_INT, {.i64 = 100}, 0, INT_MAX, FLAGS},
+     {"m3u8_hold_counters", "The maximum number of times to load m3u8 when it refreshes without new segments",
+         OFFSET(m3u8_hold_counters), AV_OPT_TYPE_INT, {.i64 = 1000}, 0, INT_MAX, FLAGS},
++    {"cookies_from_requests", "Keep HTTP response cookies for HLS requests when using a custom playlist input",
++        OFFSET(cookies_from_requests), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"http_persistent", "Use persistent HTTP connections",
+         OFFSET(http_persistent), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
+     {"http_multiple", "Use multiple HTTP connections for fetching segments",
+diff --git a/libavformat/rtmpproto.c b/libavformat/rtmpproto.c
+index 2fa2843c03e2e3cfcdd316a0c4c47eec42a18c7e..5a4c377d26f8cd550d28a24cca504a93acf467c3 100644
+--- a/libavformat/rtmpproto.c
++++ b/libavformat/rtmpproto.c
+@@ -134,6 +134,10 @@ typedef struct RTMPContext {
+     char          auth_params[500];
+     int           do_reconnect;
+     int           auth_tried;
++    int           eof_on_close;               ///< report a clean end of the connection between messages as the end of the stream
++    int           eof_confirmed;              ///< this connection can tell a clean end from a cut
++    int           play_started;               ///< the server has reported NetStream.Play.Start on this connection
++    int           read_error;                 ///< with eof_on_close, the error that every later read returns
+ } RTMPContext;
+ 
+ #define PLAYER_KEY_OPEN_PART_LEN 30   ///< length of partial key used for first client digest signing
+@@ -2225,7 +2229,10 @@ static int handle_invoke_status(URLContext *s, RTMPPacket *pkt)
+     }
+ 
+     t = ff_amf_get_field_value(ptr, data_end, "code", tmpstr, sizeof(tmpstr));
+-    if (!t && !strcmp(tmpstr, "NetStream.Play.Start")) rt->state = STATE_PLAYING;
++    if (!t && !strcmp(tmpstr, "NetStream.Play.Start")) {
++        rt->state = STATE_PLAYING;
++        rt->play_started = 1;
++    }
+     if (!t && !strcmp(tmpstr, "NetStream.Play.Stop")) rt->state = STATE_STOPPED;
+     if (!t && !strcmp(tmpstr, "NetStream.Play.UnpublishNotify")) rt->state = STATE_STOPPED;
+     if (!t && !strcmp(tmpstr, "NetStream.Publish.Start")) rt->state = STATE_PUBLISHING;
+@@ -2475,6 +2482,20 @@ static int handle_metadata(RTMPContext *rt, RTMPPacket *pkt)
+     return 0;
+ }
+ 
++/* Whether the end of the connection, met before the first byte of a chunk, is a clean end of the stream. */
++static int is_clean_end(URLContext *s)
++{
++    RTMPContext *rt = s->priv_data;
++
++    if (!rt->eof_confirmed || !rt->play_started || ff_check_interrupt(&s->interrupt_callback))
++        return 0;
++    /* A message on another chunk stream may still be incomplete. */
++    for (int i = 0; i < rt->nb_prev_pkt[0]; i++)
++        if (rt->prev_pkt[0][i].read > 0)
++            return 0;
++    return 1;
++}
++
+ /**
+  * Interact with the server by receiving and sending RTMP packets until
+  * there is some significant data (media data or expected status notification).
+@@ -2496,9 +2517,18 @@ static int get_packet(URLContext *s, int for_header)
+ 
+     for (;;) {
+         RTMPPacket rpkt = { 0 };
+-        if ((ret = ff_rtmp_packet_read(rt->stream, &rpkt,
+-                                       rt->in_chunk_size, &rt->prev_pkt[0],
+-                                       &rt->nb_prev_pkt[0])) <= 0) {
++        uint8_t hdr;
++
++        ret = ffurl_read(rt->stream, &hdr, 1);
++        if (ret == AVERROR_EOF && is_clean_end(s)) {
++            rt->state = STATE_STOPPED;
++            return AVERROR_EOF;
++        }
++        if (ret != 1)
++            return AVERROR(EIO);
++        if ((ret = ff_rtmp_packet_read_internal(rt->stream, &rpkt,
++                                                rt->in_chunk_size, &rt->prev_pkt[0],
++                                                &rt->nb_prev_pkt[0], hdr)) <= 0) {
+             if (ret == 0) {
+                 return AVERROR(EAGAIN);
+             } else {
+@@ -2749,6 +2779,11 @@ reconnect:
+         av_log(s , AV_LOG_ERROR, "Cannot open connection %s\n", buf);
+         goto fail;
+     }
++    /* A TCP close is a clean end. Over TLS only a close_notify is, if the TLS layer can require it. */
++    rt->eof_confirmed = rt->eof_on_close &&
++        (!strcmp(proto, "rtmp") ||
++         (!strcmp(proto, "rtmps") && av_opt_set_int(rt->stream->priv_data, "close_notify_eof", 1, 0) >= 0));
++    rt->play_started = 0;
+ 
+     if (rt->swfverify) {
+         if ((ret = rtmp_calc_swfhash(s)) < 0)
+@@ -2980,6 +3015,9 @@ static int rtmp_read(URLContext *s, uint8_t *buf, int size)
+     int orig_size = size;
+     int ret;
+ 
++    if (rt->read_error)
++        return rt->read_error;
++
+     while (size > 0) {
+         int data_left = rt->flv_size - rt->flv_off;
+ 
+@@ -2995,8 +3033,12 @@ static int rtmp_read(URLContext *s, uint8_t *buf, int size)
+             rt->flv_off = rt->flv_size;
+             return data_left;
+         }
+-        if ((ret = get_packet(s, 0)) < 0)
+-           return ret;
++        if ((ret = get_packet(s, 0)) < 0) {
++            /* A failed stream must not go on, or end normally, in a later read. */
++            if (rt->eof_on_close && ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
++                rt->read_error = ret;
++            return ret;
++        }
+     }
+     return orig_size;
+ }
+@@ -3191,6 +3233,7 @@ static const AVOption rtmp_options[] = {
+     {"rtmp_app", "Name of application to connect to on the RTMP server", OFFSET(app), AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, DEC|ENC},
+     {"rtmp_buffer", "Set buffer time in milliseconds. The default is 3000.", OFFSET(client_buffer_time), AV_OPT_TYPE_INT, {.i64 = 3000}, 0, INT_MAX, DEC|ENC},
+     {"rtmp_conn", "Append arbitrary AMF data to the Connect message", OFFSET(conn), AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, DEC|ENC},
++    {"rtmp_eof_on_close", "Report a connection that ends cleanly between messages, by a TCP close or a TLS close_notify, as the end of the stream", OFFSET(eof_on_close), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, DEC},
+     {"rtmp_flashver", "Version of the Flash plugin used to run the SWF player.", OFFSET(flashver), AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, DEC|ENC},
+     {"rtmp_flush_interval", "Number of packets flushed in the same request (RTMPT only).", OFFSET(flush_interval), AV_OPT_TYPE_INT, {.i64 = 10}, 0, INT_MAX, ENC},
+     {"rtmp_enhanced_codecs", "Specify the codec(s) to use in an enhanced rtmp live stream", OFFSET(enhanced_codecs), AV_OPT_TYPE_STRING, {.str = NULL }, 0, 0, ENC},
+diff --git a/libavformat/tls_gnutls.c b/libavformat/tls_gnutls.c
+index 778ca9cf40a4a3c1f4d0ca88d714b957874365d3..79ff010f430837baa0914a2c7401752cf003f96b 100644
+--- a/libavformat/tls_gnutls.c
++++ b/libavformat/tls_gnutls.c
+@@ -338,6 +338,7 @@ typedef struct TLSContext {
+     int io_err;
+     struct sockaddr_storage dest_addr;
+     socklen_t dest_addr_len;
++    int close_notify_eof;
+ } TLSContext;
+ 
+ static AVMutex gnutls_mutex = AV_MUTEX_INITIALIZER;
+@@ -695,9 +696,11 @@ static int tls_read(URLContext *h, uint8_t *buf, int size)
+     ret = gnutls_record_recv(c->session, buf, size);
+     if (ret > 0)
+         return ret;
+-    if (ret == 0)
++    /* 0 is the peer's close_notify. With close_notify_eof an end of the transport without it is an error. */
++    if (ret == 0 && !(c->close_notify_eof && c->io_err))
+         return AVERROR_EOF;
+-    return print_tls_error(h, ret);
++    ret = print_tls_error(h, ret);
++    return ret == AVERROR_EOF && c->close_notify_eof ? AVERROR(EIO) : ret;
+ }
+ 
+ static int tls_write(URLContext *h, const uint8_t *buf, int size)
+@@ -737,6 +740,7 @@ static int tls_get_short_seek(URLContext *h)
+ 
+ static const AVOption options[] = {
+     TLS_COMMON_OPTIONS(TLSContext, tls_shared),
++    { "close_notify_eof", "Report the end of the stream only for the peer's close_notify", offsetof(TLSContext, close_notify_eof), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, .flags = TLS_OPTFL },
+     { NULL }
+ };
+ 

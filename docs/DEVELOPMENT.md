@@ -1,44 +1,57 @@
-# Development on main: SE4-P13
+# Development on main: SE4-P20
 
-`main` carries an untagged development checkpoint, **SE4-P13** (build name
-`proton-ge-11-14-rtsp-se4-p13`), on GE-Proton11-14. **It is not the final
-SE4.** A later candidate on a newer GE base is in progress. SE4-P13 is source
-only: it is not tagged, not released, and there is no binary for it on GitHub.
-The latest release is still **SE3** (see [RELEASE.md](../RELEASE.md));
-everything the README and the release notes say about SE3 stays true for SE3.
+`main` carries an untagged development checkpoint, **SE4-P20** (build name
+`proton-ge-11-19-rtsp-se4-p20`), on GE-Proton11-19. **It is not the final
+SE4.** SE4-P20 is source only: it is not tagged, not released, and there is no
+binary for it on GitHub. The latest release is still **SE3** (see
+[RELEASE.md](../RELEASE.md)); everything the README and the release notes say
+about SE3 stays true for SE3. SE4-P20 replaces SE4-P13 as the checkpoint on
+`main`.
 
-SE4-P13 is published so that others can read, build and test it. It has had
-much less testing than a release (see "Testing status").
+SE4-P20 is published so that others can read, build and test it. It has had
+much less testing than a release, and it has not been played in any game (see
+"Testing status").
 
 ## What it is
 
-- **Base:** GE-Proton11-14.
-- **Wine:** the project's 56-patch series, applied after GE's own
-  `ge-video-rework`: SE4-P7's 36 patches carried to GE-Proton11-14, plus 20
-  new ones (see "Changes since SE4-P7").
-- **FFmpeg:** the pinned security backports and build modules listed below,
-  two of them new.
-- **DXVK:** two versions ship side by side, as in SE4-P7 (see "Choosing the
-  DXVK version").
+- **Base:** GE-Proton11-19 (SE4-P13 was on GE-Proton11-14). GE's own launcher
+  is used unchanged.
+- **Wine:** the project's 75-patch series, applied after GE's own
+  `ge-video-rework`. 53 of SE4-P13's 56 patches are carried over; three of
+  them (0003, 0005 and 0072) were adapted to the new base. 0046 and 0051 are
+  replaced by new versions (0046b and 0051b). 0109c (mciavi32) is no longer
+  in the series: GE-Proton11-19 contains that fix itself. 20 patches are new
+  (see "Changes since SE4-P13"); with 0046b and 0051b, 22 of the 75 are not
+  SE4-P13's.
+- **Eight of GE-Proton11-19's own patches are skipped,** each only if its
+  content matches the hash in the pin: GE's pending rtworkq hotfix (the
+  project's 0025 replaces it, as in SE4-P13) and seven of GE's `winedmo`
+  patches (0149 and 0153 to 0158), whose work the project's own patches do.
+  GE-Proton11-19 brings its own RTMP playback and its own choice of one HLS
+  quality; this checkpoint uses its own code for both instead. The reason for
+  each skip is in the comments at the top of the series file.
+- **FFmpeg:** the four pinned security backports and eleven pinned FFmpeg
+  patches, one of them new. GE-Proton11-19's build already enables FFmpeg's
+  crypto protocol (encrypted HLS) and the RTMP and RTMPS protocols, so the
+  project's crypto build patch is no longer applied.
+- **DXVK:** one, the same as in GE-Proton11-19 (see "DXVK").
 
 Files that define it:
 
-- Pin: `config/ge-proton11-14-se4-p13.env`
-- Series: `patches/series-ge-proton11-14-se4-p13`
-- Wine patches: `patches/ge-proton11-14-se4-p13/`
-- Launcher patches, applied in this order:
-  `patches/proton/0002-launcher-add-dxvk-legacy-selection-ge14.patch`
-  (SE4-P7's launcher patch with its context refreshed for GE-Proton11-14) and
-  `patches/proton/0003-launcher-verify-dxvk-legacy-set.patch`
-- Second DXVK build module: `patches/proposed/dxvk-legacy-build-module.patch`
-- Manifests: `config/ge-build-contrib-777d72b4-full-ge.tsv`,
-  `config/ge-media-cleanup-777d72b4.tsv` and
-  `release-manifests/GE-Proton11-14.manifest.tsv`
+- Pin: `config/ge-proton11-19-se4-p20.env`
+- Series: `patches/series-ge-proton11-19-se4-p20-release` (75 entries). The
+  first 68 patches are in `patches/ge-proton11-18-se4-p20/` (the directory
+  name is historical), the last seven, 0133 to 0139, in
+  `patches/ge-proton11-19-se4-p20/`.
+- List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p20.tsv`
+- Manifests: `config/ge-build-contrib-ba902cca-full-ge.tsv` (15 build inputs),
+  `config/ge-media-cleanup-ba902cca.tsv` and
+  `release-manifests/GE-Proton11-19.manifest.tsv`
+- Build script: `scripts/build-se4-p20.sh`
 
-FFmpeg patch and module files named by the pin:
+FFmpeg patch files named by the pin:
 
-- `patches/ffmpeg-security/` (four backports) and
-  `patches/ffmpeg-build/ge-proton11-9/0001-ffmpeg-enable-crypto-protocol-for-AES-128-HLS.patch`
+- `patches/ffmpeg-security/` (four backports)
 - `patches/proposed/ffmpeg-keep-rtsps-redirects-secure.patch`
 - `patches/proposed/ffmpeg-http-seek-respect-connection-close.patch`
 - `patches/proposed/ffmpeg-http-restore-filesize-on-failed-seek.patch`
@@ -47,288 +60,352 @@ FFmpeg patch and module files named by the pin:
 - `patches/proposed/ffmpeg-hls-announce-changed-init-codec-config.patch`
 - `patches/proposed/ffmpeg-enable-mpeg-video-parser.patch`
 - `patches/proposed/ffmpeg-enable-aac-parser.patch`
-- New: `patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch`
-- New: `patches/proposed/ffmpeg-export-http-resource-size-and-hls-playlist-end.patch`
+- `patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch`
+- `patches/proposed/ffmpeg-export-http-resource-size-and-hls-playlist-end.patch`
+- New: `patches/proposed/ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch`
+  (applied last)
 
-The two new FFmpeg patches are written by this project; they are not upstream
-FFmpeg commits.
+The new FFmpeg patch is written by this project; it is not an upstream FFmpeg
+commit. No longer applied:
+`patches/ffmpeg-build/ge-proton11-9/0001-ffmpeg-enable-crypto-protocol-for-AES-128-HLS.patch`.
 
-## Choosing the DXVK version
+The SE4-P13 files (its pin, series, launcher patches and the second-DXVK build
+module) stay in the repository; SE4-P20 doesn't use them. The shared scripts
+in `scripts/` now accept only SE4-P20's pin. The older shared scripts are kept
+in `compat/before-se4-p20/`, and `scripts/build-se3.sh`,
+`scripts/build-se4-p6.sh`, `scripts/build-se4-p7.sh` and
+`scripts/build-se4-p13.sh` use them. With them, the preparation checks of
+SE3, SE4-P6, SE4-P7 and SE4-P13 pass. No full build of an older version was
+run with them.
 
-SE4-P13 ships two DXVK builds:
+## DXVK
 
-- **Primary:** GE-Proton11-14's DXVK, with GE's DXVK patches, in
-  `files/lib/wine/dxvk/`. Every game uses it unless told otherwise.
-- **Legacy:** upstream DXVK `2cae043b` (v2.7.1-668), unpatched, in
-  `files/lib/wine/dxvk-legacy/`. This is the same legacy DXVK as in SE4-P7.
+SE4-P13 shipped a second, older DXVK and used it for VRChat by default, because stops of up to 34 seconds were seen in VRChat with DXVK 3.1.1. This build uses the same DXVK as GE-Proton11-19, version 3.2.1-8, for every game; the second DXVK and the switch `PROTON_DXVK_LEGACY` are gone. That DXVK contains a fix for a shader compiler that locks up, so the stops should be gone; this is a conclusion, not a measurement. The maintainer played VRChat on 6 December with DXVK 3.2-11, a slightly older DXVK in an earlier build, and it ran well. Anyone who sees such stops again can go back to SE4-P13.
 
-Why: on SE4-P7's base, in VRChat, a Unity game, the game could stop for about
-30 seconds at a time while GE-Proton11-12's DXVK 3.1.1 compiled shaders,
-typically when a world or new avatars loaded. Profiles taken during these stops
-showed the time inside DXVK itself, not in the graphics driver. Upstream DXVK
-has a similar open report,
-[doitsujin/dxvk#6052](https://github.com/doitsujin/dxvk/issues/6052). The
-legacy build is the same DXVK commit that a build of
-[SpookySkeletons' Proton-RTSP](https://github.com/SpookySkeletons/proton-rtsp)
-ships; with that build, these stops were not seen. Whether GE-Proton11-14's
-DXVK shows the same stops has not been tested; VRChat keeps the legacy default.
-
-How the launcher picks one, highest priority first (unchanged from SE4-P7):
-
-1. `PROTON_DXVK_LEGACY=1` in the launch options (or `user_settings.py`)
-   selects legacy, `PROTON_DXVK_LEGACY=0` selects primary.
-2. The compatibility tokens `dxvklegacy` and `nodxvklegacy` in
-   `STEAM_COMPAT_CONFIG` (if both are set, primary wins).
-3. VRChat (AppID 438100) defaults to legacy.
-4. Every other game uses primary.
-
-So any game can try the legacy DXVK with `PROTON_DXVK_LEGACY=1 %command%`, and
-VRChat can return to the primary DXVK with `PROTON_DXVK_LEGACY=0 %command%`.
-The launcher copies the chosen DLLs into the prefix at every launch, so
-switching needs nothing else. The first launch after a switch compiles shaders
-again. The launcher log names the variant: `DXVK variant: legacy|default
-(reason)`.
-
-New since SE4-P7: the launcher uses the legacy DXVK only when its whole DLL set
-is present, six DLLs for each of the two architectures, and checks this before
-it changes any prefix file. If one is missing, the whole set comes from the
-primary DXVK and the log says `DXVK variant: default (legacy-incomplete:
-<missing count>)`. In SE4-P7, a legacy set with one DLL missing made the launch
-fail and left the prefix without that DLL.
-
-The legacy DXVK has none of GE's DXVK patches (for example HDR detection and
-fullscreen fixes for specific games). D3D12 games run on VKD3D-Proton, which
-uses DXVK only for DXGI; that pairing has not been tested with the legacy
-DXVK.
+This build itself has not been played in VRChat yet.
 
 ## How to build it
 
 ```sh
-bash scripts/build-se4-p13.sh \
-  --work-dir /path/to/new/directory \
-  --fresh-setup-receipt /path/to/fresh-setup-receipt.json
+scripts/build-se4-p20.sh --work-dir /srv/proton-build/se4-p20
 ```
 
-The host requirements, the receipt and the rules about work directories and
-caches are the same as in [BUILDING.md](BUILDING.md). What differs:
+One call fetches and checks the pinned inputs, makes the Wine receipt itself
+(offline) and builds offline under Podman. Unlike SE4-P13, no receipt has to
+be made beforehand; `--fresh-setup-receipt FILE` still uses a given one. The
+work directory must not exist yet and must be outside every home directory.
+The host tools, the disk space, the options and what to do after a failure
+are in [BUILDING.md](BUILDING.md#build-se4-p20-main). `nix run
+.#build-from-source` still builds SE3.
 
-- Run the script directly, with the host tools from `shell.nix` available.
-  `nix run .#build-from-source` still builds SE3.
-- No build-inputs archive exists for this checkpoint. All 15 contrib inputs
-  are fetched from their original URLs and checked against the pinned
-  manifest. GE-Proton11-14 builds Piper's phonemizer from its own source
-  module, so the Piper `pic.zip` download of earlier candidates is gone.
-- The legacy DXVK needs no separate download: its source is exported at
-  prepare time from the DXVK repositories that the GE source checkout fetches,
-  and checked against pinned commit and tree ids. The export first checks that
-  those repositories hold every pinned legacy commit.
-- The pin skips one GE patch (see the comments in the pin): GE's pending
-  rtworkq hotfix, which conflicts with the project's own rtworkq patch.
-  GE-Proton11-14 has no protonfixes patches, so SE4-P7's second skip is gone.
-- One of GE-Proton11-14's own later patches adds a whitespace-only line to
-  Wine, so the prepared tree's final `git diff --check` output is checked
-  against a digest in the pin.
+## Changes since SE4-P13
 
-The pin budgets 8 jobs (Make 4 x Ninja 2); the script accepts at most 8.
-`scripts/build-se1.sh`, `build-se2.sh`, `build-se3.sh`, `build-se4-p6.sh` and
-`build-se4-p7.sh` are unchanged.
+This build was run side by side with SE4-P13 and SE3, the two public builds, on one virtual machine without a graphics card. It did better than both in four points: MP3 files keep their sound after a skip, RTMP and RTMPS streams play, very short films (0.13 seconds) loop, and programs that read films themselves lose no pictures or sound after a pause. It did worse in some points too; each of them is under "Known issues" and names SE4-P13 or SE3.
 
-## Changes since SE4-P7
+This list names what the patches of this build change compared with SE4-P13. Where a number is given, it was measured on this build alone or side by side with GE-Proton11-19.
 
-- **Rebased on GE-Proton11-14.** SE4-P7's Wine series was carried to the new
-  GE base. The launcher patch's context was refreshed for GE-Proton11-14's
-  launcher; the lines it adds and removes are unchanged.
-- **The legacy DXVK is used only when its set is complete** (see above).
-- **Replacing a media engine's source** (`SetSource()`) while the old source
-  is still loading, starting or seeking:
-  - notifications raised for the replaced source (for example `CANPLAY` or
-    `FIRSTFRAMEREADY`) are no longer delivered after the replacement;
-  - a Start that the session cancelled no longer raises `PLAYING`;
-  - the new source no longer sometimes fails to start when the old one is
-    replaced during a Start or a seek (about 3 % of the rounds of a stress
-    test before);
-  - the media session now names, in its events, the presentation they belong
-    to (a Wine-private attribute), and the engine ignores the events of a
-    replaced source;
-  - after `SetSource(NULL)`, or after a source that could not be opened,
-    `Play()` and seeks no longer act on the old presentation (before, its
-    frames were delivered again, or `SEEKED` never came).
-- **HEVC in fragmented-MP4 HLS:** when a track's init section changes its HEVC
-  parameter sets, the new ones now reach the decoder.
-- **Closing a network source no longer waits for FFmpeg.** Shutting down an
-  HTTP, HLS or RTSP source could block the calling thread (for a game, often
-  its main thread) for up to about 100 ms while FFmpeg finished a network
-  wait. A new FFmpeg companion lets the source end that wait at once.
-- **Closing an RTSP source now sends TEARDOWN,** so the server can drop the
-  session at once. An RTSP session over UDP otherwise lived until the server's
-  own timeout, and a server with few session slots could run out of them.
-- **Stream format data is allocated with `CoTaskMemAlloc`,** which removes
-  "mismatching heap" messages and a leak when another module freed it.
-- **Process exit no longer hangs in the sound driver.** At process exit, Wine's
-  audio device module no longer tears down the PulseAudio connection, which
-  could wait for ever on a lock held by a thread that had already been
-  terminated. Unloading the module normally still runs the full teardown.
-- **A lost start after `Play()` and an immediate seek is fixed.** `Play()`
-  followed at once by a seek (for example `SetCurrentTimeEx(0)`) could leave
-  the clock at 0 for good: one frame shown, no audio, no error.
-- **A looping source of 1 ms or less no longer freezes the application.** With
-  looping on, such a source (or an ADTS AAC file or a JPEG opened over
-  `file:`, whose duration is unknown) made the engine call itself until its
-  thread's stack overflowed, with the engine lock held. It now ends once. With
-  looping on, a `file:` source whose duration cannot be determined therefore
-  ends once instead of looping.
-- **Audio taken from an audio effect no longer runs ahead at the start.** An
-  application that takes its audio from an audio effect in front of the audio
-  renderer (as VRChat's video players do) was handed up to about 128 ms of
-  audio before the picture started when a stream began before its first
-  decodable video frame; in the measured cases that audio played about 60 to
-  80 ms ahead of the picture, with silence at the start. The renderer now asks
-  for no samples while the playback rate is 0, and a media type change
-  prerolls only while the clock runs. The cost: less audio is buffered at the
-  start, and an application that sets rate 0 on a running session without
-  pausing it now hears the queued audio play out and then silence, with the
-  clock stopped, until the rate returns.
-- **A file whose tracks end far apart is read to its end.** The demuxer stops
-  reading once 64 MiB or 1,024 packets are queued. When one track ended early,
-  its end of stream never came: the synchronous source reader could wait for
-  ever, and the media engine stopped the video at the end of the audio without
-  reporting the end. Now a sample request waiting on an empty stream lifts the
-  packet limit, and a source known to end reads on to its end, as stock GE
-  does. Only inputs known to end qualify: containers that read every packet
-  from their own input (MP4/MOV, Matroska/WebM, MPEG-TS, MPEG-PS, AVI, ASF, FLV
-  and Ogg), by that input's size; HTTP responses whose own framing states the
-  size; and HLS when every playlist has its end tag. A plausible but false size
-  is trusted as stated. Every other input keeps the 64 MiB bound (see "Known
-  limits"). An allocation failure while reading now ends the read with
-  `E_OUTOFMEMORY` instead of leaving requests waiting.
-- **A close-delimited HTTP response ends at the server's orderly close.** A
-  direct HTTP response with no length and no chunked framing was fetched again
-  from byte 0 after every close, thousands of times. It now ends at an orderly
-  close; a reset or a timeout still reconnects. A live feed served this way
-  that closes cleanly now ends instead of rejoining, as in stock GE.
-- **mciavi32:** a video window is no longer resized when the width or height
-  is zero. This is GE-Proton's own fix, carried until a GE tag includes it.
-- **FFmpeg:** two new companions. One lets a thread's blocking network waits be
-  ended at once (used by the close fix above). The other exports two read-only
-  values, the size that an HTTP response's own framing states and whether every
-  HLS playlist has ended, and adds the option that ends a close-delimited
-  response at an orderly close.
+**One DXVK for every game, also for VRChat**
+
+- SE4-P13 used an older DXVK for VRChat, because stops of up to 34 seconds were seen there with DXVK 3.1.1.
+- This build uses the same DXVK as GE-Proton11-19, version 3.2.1-8, for every game, and the switch `PROTON_DXVK_LEGACY` is gone.
+- That DXVK contains a fix for a shader compiler that locks up, so the stops should be gone; this is a conclusion, not a measurement.
+- The maintainer played VRChat on 6 December with DXVK 3.2-11, a slightly older DXVK in an earlier build, and it ran well.
+- If you see such stops again, go back to SE4-P13.
+- This build itself has not been played in VRChat yet.
+
+**RTMP and RTMPS streams play**
+
+- RTMP and RTMPS live streams now open and play.
+- For RTMPS, the server's certificate must be trusted and must match the server's name.
+- If the connection is lost, the player first plays what had already arrived and then reports an error. This doesn't hold if the server only goes silent; see "Known issues".
+- Only one RTMP server was tried, MediaMTX.
+
+**HLS streams with several qualities: one quality is chosen**
+
+- When an HLS stream offers several qualities, the player now plays one of them, so picture and sound come from the same quality.
+- It prefers AAC or MP3 sound, then the highest picture up to 1080 lines (`PROTON_HLS_UNCAP=1` lifts that limit), then H.264, then the higher bit rate.
+- This holds for every HLS stream over HTTP or HTTPS.
+- Only the chosen quality is loaded if the path of the stream's address contains `.m3u8` or `/hls_playlist/` and the list names the codecs and the picture size of every quality. Otherwise the whole list is opened, and the other qualities are turned off afterwards.
+- In some of these streams a skip lands a few seconds late, or the video starts a few seconds in; see "Known issues".
+
+**Sound and picture stay together after a skip in videos with MP3 sound**
+
+- After a skip in an AVI, MKV or TS video with MP3 sound, sound and picture now stay together.
+- Before, the sound could be far away from the picture after such a skip.
+
+**The last pictures of a video are shown**
+
+- The last pictures of a video are now shown, and the last one stays on screen after the end.
+- Before, an earlier picture could stand still while the sound played out.
+- In a looping 5-second test film, all 150 pictures were shown in each of 54 rounds.
+
+**Replay, end and skip to the end**
+
+- Playing a video again after its end now begins at the start, also after a skip. The time shown starts at 0 too.
+- A skip to the end now stops playback, as a normal end does.
+- The end of a video is now reported when its sound has been played, not when the sound was handed to the sound system.
+
+**Playback speed**
+
+- A playback speed that a program sets before a video without sound has loaded is now used.
+- The time shown is now right when playback goes on at a speed other than normal.
+
+**Films that start with too few pictures (a repair compared with GE-Proton)**
+
+- When a program starts a film from a file and skips at once, as players that keep a film in step do, the film could play with less than half its pictures until the next skip or loop.
+- In our test, with the skip at the moment that is hardest for the player, this happened in 135 of 416 starts in GE-Proton11-19 and in none of 416 in this build. The two numbers come from separate runs of the same test.
+
+**HLS: empty playlists and cookies**
+
+- An HLS stream whose sound or picture list has no parts yet no longer crashes the program. Such a list is skipped.
+- If that list was the only sound, opening fails, so that the program can try again later instead of playing without sound.
+- Cookies that an HLS server sends are now kept for the requests that follow.
+
+### For programs that read videos themselves
+
+These points concern programs that use the source reader of Media Foundation.
+
+**Times and tracks**
+
+- Sound and picture keep their times when a track is turned on or off after a skip. Before, the times could go back to 0, or the tracks drifted apart.
+- Windows Media files whose picture starts later than the sound stay in step after a skip.
+- A track that is turned on while the video plays now gives data, with the exceptions listed under "Known issues".
+
+**More reads get an answer**
+
+- Looping by "skip to the start and read" from the reader's callback no longer hangs, and a read right after a skip is answered.
+- More waiting reads now get their answer at the end, after an error and when the source is closed. The exceptions are listed under "Known issues".
+- When a paused file goes on, every open request gets its data. In our test all 46 runs, each with 1,000 open requests for pictures and 1,000 for sound, got everything; GE-Proton11-19 left some without data.
+
+**Memory, closing and errors**
+
+- Reading a video no longer leaves a little memory behind at every read, skip and flush.
+- Closing a Windows Media reader from inside its own callback now frees everything.
+- A program that gives the media session its own output no longer gets a call to remove a clock that was never set, which could crash an output that doesn't expect it.
+- After a read error, the reader reports the stream the error belongs to.
+
+### From the newer GE-Proton base
+
+This build is based on GE-Proton11-19; SE4-P13 was based on GE-Proton11-14. GE-Proton11-19 brings a newer Valve Wine and a newer DXVK, and its FFmpeg is built with encrypted HLS, RTMP and RTMPS. GE-Proton11-19 has its own RTMP playback and its own choice of one HLS quality; this build uses its own code for these instead. Unlike GE-Proton11-19, this build reports a live HLS stream as live. For all other changes of the base, see GE-Proton's own release notes for 11-15 to 11-19.
+
+## Known issues
+
+First what a viewer can meet in ordinary use. Then rare cases that can stop playback, hang, crash, lose sound or pictures, or show a wrong picture. Then a short group for programs that read or process videos themselves. Other rare points are listed below, under "Known limits".
+
+### What a viewer can meet
+
+**After a skip in some videos, the playback time starts a little late**
+
+- After a skip in some HLS and TS videos, such as 1080p at 60 frames per second, the playback time starts moving about 0.1 to 0.2 seconds later than in GE-Proton11-19.
+- The picture itself comes about as fast: at most 0.06 seconds later in one test video, and earlier in another.
+- This was measured with and without a graphics card.
+
+**HLS videos with several qualities: a skip can land a few seconds after the chosen place**
+
+- In some HLS videos that offer several qualities, a skip can land at the next key picture (a point the video can start playing from) instead of the place you chose, often 2 to 5 seconds later.
+- If you skip into the last stretch after the video's final key picture, no new picture may appear. If the video carries its sound separately, the sound goes on; otherwise the sound stops too.
+- It depends on how the video was made, so in a given video it happens at every such skip or never. It also happens in a stream that is still being recorded.
+- GE-Proton11-19 does the same.
+- In the video tested side by side, SE4-P13 and SE3 landed at the right place and this build 1 to 2 seconds late. SE4-P13 and SE3 play the first entry in the list, and this build plays the best one up to 1080p. In this video the list named the same video twice, once shifted by a hair, and only the entry this build chose had the fault.
+- A fix is planned for the next version.
+
+**Some HLS videos start a few seconds in**
+
+- Some HLS videos, for example many that carry their sound separately, begin at their second key picture, often 2 to 5 seconds into the video.
+- Or the video shows that picture as a still image until the sound gets there.
+- GE-Proton11-19 does the same or begins even later.
+- In the video tested side by side, SE4-P13 and SE3 began at the start, for the same reason as above: they play the first entry in the list.
+- A fix is planned for the next version.
+
+**Live HLS streams: a skip to the newest part can wait**
+
+- In an HLS stream that is still being recorded, a skip to the newest part can show no new picture for a while: about 5 seconds with 2-second parts in an older test, about 8 seconds with 4-second parts in the side-by-side test. In the older test the stream then played on normally. In the side-by-side test, the player waited for more data again after about a second (24 pictures); the test ended about 2 seconds later, so we don't know when it would have gone on. This was the same on all three builds, in every run.
+- Where SE4-P13 and SE3 were tested, they waited just as long. GE-Proton11-19 ignores such a skip and plays on at the old place.
+- In a separate test of a skip to the very end of the newest part (0.06 seconds before it), this build showed its picture after 0.7 seconds, where GE-Proton11-19 needed 4.9 seconds. Playback then paused once for about 0.4 seconds, some 7 seconds later.
+- In a test of the FFmpeg library, not of the player, a skip into about the last 0.1 seconds of the newest part waited until the next part arrived: about 2 seconds with 2-second parts and about 6 seconds with 6-second parts. If the stream stops for good at that moment, no picture comes until the next skip (known from reading the source). GE-Proton11-19 waits too or ignores the skip.
+
+**Live RTMP streams: the end can be cut short or lost**
+
+- When an ordinary live RTMP stream breaks off, this build loses about 0.17 seconds more of the last picture than GE-Proton11-19, and neither loses sound.
+- It loses less in two cases: 0.21 to 0.25 seconds of picture, where GE-Proton11-19 loses 3.5 to 3.8 seconds when a lot of video had already reached the player, and 2.75 seconds when playback was paused as the connection broke.
+- If the server goes silent for 15 seconds instead of closing the connection, the last seconds that had already arrived are not played (known from reading the source, not seen in a test).
+- The end can be reported up to about half a second later than in GE-Proton11-19, and after a lost connection the player gets a network error where GE-Proton11-19 reports a normal end.
+- A fix for the lost end is planned for the next version.
+
+**Live RTMP streams: after a dropout, the picture can come back late or stand still**
+
+- If the streamer drops out for about 5 seconds and comes back, picture and sound come back later than in GE-Proton11-19. How much depends on the stream's clock.
+- If the streamer's clock starts again at zero, the picture returns about 0.22 seconds later and the sound about 0.44 seconds later (ten pairs of runs). In a separate test of three runs, one run brought the picture back 0.29 seconds later. After the return, the picture stops once more for about 0.2 seconds, at worst 0.34, where GE-Proton11-19 stops for about 0.06.
+- If the streamer's clock runs on, the picture moves again about 0.43 seconds later and the sound comes back about 0.39 seconds later (three pairs of runs).
+- If the streamer comes back on the same connection with a clock that starts at zero, and you joined more than about 60 seconds into the stream, the picture can stand still for good, without an error. This is worked out from how FFmpeg handles the clock and hasn't been seen in the player. GE-Proton11-19 does the same.
+- A dropout of about 1 second adds no delay.
+
+**Live RTSP streams: late sound when joining, and one small jump near the start**
+
+- When you join a live RTSP stream, the sound starts after about 1.6 seconds, the same as in SE4-P13. SE3 starts the sound after about 1.1 seconds, but then has a hole of about 0.45 seconds in it.
+- In a live RTSP stream, playback can jump once by a fraction of a second when the server's first timing report arrives, because sound and picture are lined up again at that moment.
+- With MediaMTX, the first person to watch a stream had sound and picture about 0.1 seconds apart for roughly the first 10 seconds, and the jump then left out two to four pictures.
+- It didn't happen every time, and in that test it didn't happen when others were already watching the stream.
+- In the side-by-side test, which joined a running stream, about 0.1 seconds of sound was left out some 11 seconds after joining, in 3 of 5 runs. SE4-P13 did the same.
+- SE3 and SE4-P13 have the same jump. We plan to look into it.
+
+**Without a graphics card: single pictures of a film can be missing**
+
+- On a computer or virtual machine that draws without a graphics card, single pictures of a film can be missing. The code that causes it handles films from every place alike; we saw it with films loaded over HTTP as one file.
+- Usually about 1 picture in 19 was missing, in the worst single start 1 in 7. There were never more than 0.13 seconds without a new picture. The sound was not affected in this test.
+- A stream over HTTP whose length isn't known didn't show it.
+- Films from disk lost no pictures in our tests without a graphics card (54 runs), but the same code handles them, so it can't be ruled out there.
+- It was seen only without a graphics card. It was not seen with the finished build in 19 short film starts over HTTP on real graphics cards (NVIDIA RTX 3070 Laptop and integrated AMD graphics), nor in 175 runs with an earlier development build of SE4-P20 and with other builds on the same laptop and cards.
+- Those runs on real cards were short, and a computer whose graphics driver doesn't work also draws without a graphics card, so this entry stays.
+- SE4-P13, SE3 and GE-Proton11-19 don't have it.
+- In the same tests over HTTP, the films also stutter once right at the start, for about 0.3 seconds at the first start and 0.2 seconds at the next, as in SE4-P13 but not in SE3. This too was seen only without a graphics card: not with the finished build in the same 19 starts on real cards, nor on real cards with earlier builds.
+
+### Rare
+
+**Streams whose end isn't known: playback can stop when one track ends or pauses**
+
+- In streams whose end can't be known in advance, such as live HLS, live RTSP, RTMP and some HTTP answers, playback stops for good, without an error or an end, once about 64 MiB of one track waits while the other track has ended or paused.
+- In a live HLS stream whose sound ended while the pictures went on, at about 25 Mbit/s, playback stopped 0.7 seconds after the sound ended. GE-Proton11-19 paused for about 10 seconds and then played on.
+- At 5 Mbit/s the stop would come after about 107 seconds, by calculation.
+- A file over HTTP can fall into this group when the server writes `Content-Range: Bytes` with a capital B or sends an empty `Content-Encoding:` header. Details are under "Known limits" below.
+
+**A web server that never answers: the error comes after about 30 seconds**
+
+- If a web server accepts the connection for an HLS playlist and then never answers, the player reports an error after about 30 seconds.
+- If the program closes the player during that time, closing can take up to about 27 seconds.
+- GE-Proton11-19 reported no error within 120 seconds in this case, and had not finished closing after 160 seconds.
+- A missing playlist still gives an error at once. An unknown server name, a refused connection or a "503" answer gives one after about 4 seconds, where GE-Proton11-19 reports it at once.
+
+**An error answer labelled as compressed can keep the player busy**
+
+- If a server answers a skip with an error page that it labels as compressed, the read can go on until its time limit instead of ending.
+- In SE4-P13 this was seen only in a test of the FFmpeg library, never with a real server.
+- Whether it still happens in this build couldn't be settled by reading the source.
+
+**HLS: when the best quality's sound list is missing, a lower quality is played**
+
+- In an HLS list whose best quality comes first, but whose sound list for that quality isn't on the server, this build plays a lower quality with sound (720p in the test).
+- SE4-P13 and SE3 played the best quality with sound, and GE-Proton11-19 the best quality without sound.
+
+**HLS: a broken list can keep a stream from playing**
+
+- If a broken HLS list gives the chosen quality an address that can't be opened at all, no other quality is tried and the stream doesn't play. GE-Proton11-19 and SE4-P13 leave that quality out and play another.
+- If the chosen quality's own list loads but its parts fail, no other quality is tried either. By reading of the source, GE-Proton11-19 and SE4-P13 don't play the stream in that case either.
+- Both cases are known from reading the source and haven't been seen in a test.
+
+**Live streams that start with only sound or only picture**
+
+- If a live stream starts with only sound or only picture, a track that appears later is not played.
+- This is known from reading the source and hasn't been seen in a test.
+
+**Switching videos while a paused video still loads**
+
+- Switching to a new video while a paused video is still loading can leave the new video stuck at speed 0 (the speed of a paused video).
+- A paused video may then stay frozen, and a video without sound may freeze or play at the wrong speed.
+- A video with sound plays on, but may report the wrong speed.
+- It needs specific timing and is unlikely when one video plays at a time.
+
+**MP3 sound at 24 kHz or less: the video plays almost silent**
+
+- A video whose MP3 sound has a sample rate of 24 kHz or less plays almost without sound. This was measured with an ordinary film in the player.
+- SE4-P13 and SE3 do the same. GE-Proton11-19 has the same code; it was not measured there.
+
+**When the sound stops: sound device, sound server and silence**
+
+- If the sound server goes away during a film, the film stands still, with no end and no error. SE4-P13, SE3 and GE-Proton11-19 do the same.
+- If the sound output stops, the player restarts about 1.5 seconds later, as SE4-P13 did, but only if a picture is waiting and the playback clock can still be read.
+- There is no restart in streams that can't be skipped, such as live streams, or in programs that fetch every picture at once, and playback stands still there (known from reading the source, not seen in a test).
+- While the sound server is stalled, a program's pause, stop or volume call on a player can wait until the stall ends, as in SE4-P13.
+- When the sound comes back after 30 seconds of silence, 9 to 12 pictures were left out in our tests.
+- If the sound device disappears for good just as a film ends, the player can stay "playing", with no sound and no end. GE-Proton11-19 reports the end there. This is known from reading the source.
+
+**Closing a player as its sound starts or stops**
+
+- Closing a player at the very moment its sound starts or stops can wake another part of the program by mistake, which can make that part hang or misbehave.
+- This is known from reading the source and has never been seen in a test. SE4-P13 has the same code.
+
+**Two threads that first use the same work queue at the same moment**
+
+- If two threads use the same system work queue of Media Foundation for the first time at the very same moment, closing doesn't wait for some of the work. That can crash the program or leave a little memory behind.
+- This is known from reading the source and has never been seen in a test. GE-Proton11-19 doesn't have it; SE4-P13 has the same patch.
+
+### Only programs that read or process videos themselves
+
+- **Closing can hang.** If a program passes its own media source and asks for it to be disconnected on shutdown, closing can hang when a track that had played was turned off before closing, or after a failed skip. This is known from reading the source and hasn't been seen in a test.
+- **The player can stand still or never report the end.** Seen: after a track is turned off and on again (with an MKV file from disk), and when a program asks for undecoded sound twice right after a skip while the data comes slowly. By reading only, not seen in a test: an own source that sends an unusual error at the start or never reports that buffering finished, a speed change with several sources, a failed memory allocation as buffering finishes or at the end, two track changes around a skip, an error in the picture or sound output, a marker sent while the output is stopped, and tracks swapped at the moment an RTMP connection breaks.
+- **Sound or pictures can be lost.** By reading only, not seen in a test: the first sound packet when sound is turned off just after it was turned on during a skip; upcoming sound in MP4 files that store sound well ahead of the picture, when a track is briefly turned off; a last picture or answer when a decoder reports two format changes in a row at the end; one packet when a program throws away the answer to a read made just before a skip; a request made at the very moment a paused film goes on. With the plain source reader, the pictures still queued when a live RTSP or HTTP stream ends are dropped, as in SE4-P13.
+  - Measured: a program that decodes MP3 itself at a quarter of the rate, handing over ten frames at a time, loses half a block of sound at each input. SE4-P13 and SE3 do the same.
+- **A wrong picture after a skip.** If a newly turned-on sound track is turned off while a skip is still running, the picture can go on from the old place (MP4 and similar files, programs that read through a callback). A program that rewrites an open raw MPEG video file can get the old picture once when it repeats a skip. Both are known from reading the source and haven't been seen in a test.
+- **A reader that stops working.** If a program turns a sound track off and on again while the player is still announcing it after a skip, that read fails, and every later read and skip of that reader fails too. This is known from reading the source and hasn't been seen in a test. Also, reading a track that is turned off gives an error at once, and so does a read that was requested but hadn't begun when the track was turned off; a program that stops at any error could stop playing.
+- **A picture turned off and on comes back late or damaged.** In H.264 MP4 videos whose width and height are multiples of 16, such as 1280x720, a picture turned off for more than 2 seconds comes back only at the next key picture, up to about 10 seconds later with common encoder settings. In 1920x1080 videos it comes back at once but damaged, with blocks and smears, until the next key picture (up to 10.1 seconds in our tests). After less than about 2 seconds off before the first skip, it comes back late by that time and stays late; by reading of the source, slide shows, screen recordings and clips with one key picture can stay hidden until the next key picture, the end or the next skip. In the tests GE-Proton11-19 brought no picture back at all.
+- **Programs that use the sample grabber or the sink writer themselves, without a media session, can lose samples, hang or crash.** Measured: samples can be lost when the program closes, stops or restarts at 0 while its clock is paused or at speed 0, and a marker can stay unanswered if the program stops or closes during a callback. By reading of the source: a callback that waits for its own marker hangs; with the option to ignore the clock, closing from another thread can return while a callback still runs, which can crash a program that frees its data right away; after some changes of the clock no more samples come. This is new since SE4-P13, and GE-Proton11-19 doesn't have it, with one exception: a callback that waits for its own marker also hangs there if the program uses the sink writer with the option to ignore the clock.
 
 ## Testing status
 
-The results below are from automated tests on a virtual machine, one run per
-build. Each set ran SE4-P13, stock GE-Proton11-14 and SE4-P7 side by side. The
-tests drive the media engine the way VRChat's video players do; the game itself
-was not run. They are not a release qualification.
+The full account is in [TESTING.md](TESTING.md#testing-of-se4-p20). In short:
 
-- **Finite files with an early-ending audio track** (a 90-second 1080p H.264
-  file whose audio stops after 10 s), played to the end in four forms:
-  - In the two finite HLS forms, SE4-P13 reads **worse** by the test's rule.
-    It delivered all 2,696 frames and reported the end at 90.6 s and 90.8 s.
-    Stock GE-Proton11-14 reported the end about 2 s sooner (88.5 s and 88.8 s)
-    because it dropped about 300 frames (2,399 delivered). The rule allows
-    1 s.
-  - In the other two forms, SE4-P13 played to the end like stock (2,696
-    frames against 2,699, the end within 0.1 s of stock's).
-  - SE4-P7 did not reach the end in any of the four.
-  - Memory: SE4-P13's peak was 39 to 56 MiB above stock's in these four; its
-    growth during playback was below stock's.
-- **Audio from an audio effect at the start:** audio handed to the effect
-  before the picture started was 0 ms on SE4-P13, against 128 ms on stock and
-  128 to 149 ms on SE4-P7 (two readings each).
-- **Four players at once,** 60 s of one 200-second 1080p file: frames summed
-  over the four players were 2,702 on SE4-P13, 2,822 on stock (SE4-P13 4.3 %
-  fewer) and 2,354 on SE4-P7. Peak memory was 1,168 MiB, against 1,050 MiB on
-  stock and 1,149 MiB on SE4-P7; growth 44 MiB, against 21 and 12. These counts
-  compare the builds on the same machine; they are not real-time frame rates.
-- **Four players on a file whose audio ends after 10 s** (reported, not
-  judged): memory grew 589 MiB on SE4-P13, against 517 on stock and 88 on
-  SE4-P7, with peaks of 1,663, 1,544 and 1,223 MiB. Frames: 2,819, 2,772 and
-  833.
-- **Closing and switching sources:** closing an RTSP source sent TEARDOWN in 3
-  of 3 runs over TCP and 3 of 3 over UDP (stock the same; SE4-P7 0 of 3). All
-  9 closes were prompt (SE4-P7 9 of 9, stock 0 of 9). A set of source-switching
-  and reader jobs matched SE4-P7 or stock, or was healthy on its own. A seek
-  timing test passed on HLS, RTSP and three ASF forms (compared with stock and
-  an earlier development build).
-- **Not tested:** in-game play of this exact build (including whether the
-  legacy DXVK avoids the VRChat stops), VR/OpenXR at runtime, D3D12 games with
-  the legacy DXVK, and Wine's unit tests on the built tool.
+- **All tests but one short series ran on one virtual machine that draws
+  without a graphics card.** The short series: film starts over HTTP on a
+  laptop with an NVIDIA RTX 3070 Laptop and integrated AMD graphics, 19 starts
+  of the finished package and 19 of SE3, in turns, about nine minutes in all;
+  no missing pictures and no stutter at the start. The test programs drive the
+  player the way VRChat's video players do; no game was run. They are not a
+  release qualification.
+- **The test suite:** 19 sets on the finished package, side by side with
+  stock GE-Proton11-19. 18 passed. The set with Wine's own unit tests fails,
+  only at lines about spatial sound that stock GE-Proton11-19 fails as well.
+  One test needed a third try where the suite's rule allows two. Counted
+  strictly by the suite's own rules, 17 passed, one is open (the set with the
+  third try) and one failed, and the suite as a whole counts as not passed.
+- **Side by side with SE4-P13 and SE3:** 698 sessions. Better than both in
+  four points, worse in some; see "Changes since SE4-P13" and "Known issues".
+- **Not tested:** VRChat or any other game with this build, live streams and
+  longer playback on a real graphics card with the finished package, programs
+  other than the test programs and Wine's WordPad, more than one RTMP server
+  (MediaMTX), and Windows for comparison.
 
 ## Known limits
 
-The first four limits are carried over from SE4-P7. The others are new in this
-list; they were measured on development builds of the same series (or are
-inferred where they say so), not on this exact build.
+The limits below apply to this build. Those that SE4-P13 already listed are still in the code, as far as reading the source shows; where a number is from SE4-P13's tests, it says so. Limits that can stop playback, lose data or show a wrong picture are also under "Known issues" above.
 
-- Live RTSP: when the server's first RTCP sender report arrives, FFmpeg
-  re-aligns audio and video, so playback can jump ahead once by a fraction of
-  a second (carried over from SE3).
-- A player that polls at exactly the video frame rate can see 60 fps content at
-  40 fps, because Wine's audio clock advances in 10 ms steps. This is
-  pre-existing and also in SE3.
-- While the audio server is stalled, an application's pause, stop, volume or
-  shutdown call on a player can still wait until the stall ends. This is work
-  in progress.
-- Several video players share one work queue, so a slow event handler in one
-  player can delay another player's events. This is work in progress.
-- **Live RTSP, one track paused.** If one track of a live RTSP stream (audio
-  or video) pauses while the other keeps arriving, the media engine delivers
-  no further frame once about 64 MiB of the other track is queued: after about
-  21 s at 25 Mbit/s, or about 2 minutes at 4 Mbit/s (computed from the bound).
-  It reports no error and no end; whether a reload recovers was not tried.
-  Stock GE-Proton11-14 freezes for the length of the pause and then resumes.
-  SE4-P7's media engine also freezes there, but SE4-P7's plain source reader
-  plays through, so for that reader this is a regression. Measured with a 40 s
-  audio pause at 25 Mbit/s. Live catch-up for this case is not included.
-- **Plain source reader, end of a live RTSP session.** For an application that
-  reads samples from any stream one at a time (the synchronous source reader),
-  the end of a live RTSP session is reported as a network error so that
-  players retry, as in SE3 and SE4-P7, and the frames still queued are
-  dropped: about 60 at the live edge, and in tests where more was queued, the
-  last 5 s (149 frames) or 40 s (1,200 frames). SE4-P7 and SE3 lose at most
-  one frame; stock GE-Proton11-14 loses none. The media engine lost 10 to 22
-  of 2,640 frames in the same tests.
-- **HTTP `Content-Range: Bytes …`.** A response whose range unit is
-  capitalised is valid (range units are case-insensitive) but is not
-  recognised as finite, so a file whose audio ends early can stall at the
-  64 MiB bound. By code review, stock GE-Proton11-14 plays it to the end. The
-  FFmpeg-level behaviour was verified; the stall itself is inferred, not
-  measured in Wine, and SE4-P7 was not tried.
-- **HTTP with an empty `Content-Encoding:` header.** On such responses a
-  development build stalled at about 10.6 s (301 frames), with no end and no
-  error, in both forms tried (one run each); stock GE-Proton11-14 played to
-  the end. SE4-P7 was not tried. The cause is not known.
-- **Live HTTP streams that end in an error** lose their last 6 frames (about
-  0.2 s) in the plain source reader. SE4-P7 loses 1 or 2, stock
-  GE-Proton11-14 none.
-- **A seek answered by an error response labelled as gzip** (a 4xx or 5xx
-  status with a Content-Length and no chunking) makes the read spin until its
-  deadline, as in SE4-P7; stock GE-Proton11-14 ends it with a false end of
-  file. Measured at the FFmpeg level, not in Wine; no real server has been
-  seen doing this.
-- **Inputs that cannot be shown to end keep the 64 MiB bound.** For example:
-  MXF, RealMedia, NUT, WTV and DV files; chunked, compressed or close-delimited
-  HTTP responses (except a kept-alive chunked 206 with one valid range and a
-  total); malformed responses; HLS with an unfinished playlist; RTSP; and
-  ffconcat lists. On such an input, a track that ends or pauses with about
-  64 MiB of the other track still ahead stalls: picture and sound stop with no
-  error and no end. Stock GE-Proton11-14 has no such bound and reads on, with
-  its memory growing. Several of these cases are inferred and have not been
-  run: there is no run of a live HLS or live HTTP gap of that size, no stock
-  run of the ffconcat case, SE4-P7 was run on only two of the cases and SE3 on
-  none.
-- **A live HTTP feed without a length that the server closes cleanly now
-  ends** instead of rejoining, as in stock GE-Proton11-14 (SE4-P7 rejoined).
-  A connection reset still rejoins. Timeouts and chunked feeds are meant to
-  rejoin too, but only resets were tested.
-- **Memory:** SE4-P13's peak memory was higher than stock GE-Proton11-14's in
-  every test above that measured it, by 39 to 119 MiB (see "Testing status").
+**Carried over from SE4-P13**
+
+- **Live RTSP jumps once at the first sender report.** When the server's first RTCP sender report arrives, FFmpeg lines up sound and picture again, so playback can jump once by a fraction of a second. With MediaMTX, the first viewer had sound and picture about 0.1 s apart for about 10 s, then a jump that left out two to four pictures; joining a running stream didn't show it. A later side-by-side test that joined a running stream left out about 0.1 s of sound some 11 s after joining, in 3 of 5 runs, as SE4-P13 did.
+- **60 fps can be seen as 40 fps.** A player that polls at exactly the frame rate can see 60 fps at 40 fps, because Wine's sound clock moves in 10 ms steps. The renderer still uses the driver's position as it is.
+- **Calls can wait while the sound server is stalled.** A program's pause, stop, volume or shutdown call on a player can wait until the stall ends.
+- **Players share one work queue.** In the media session, a slow event handler in one player can delay another player's events. The source reader has a queue of its own, except for Windows Media.
+- **Live RTSP, one track paused.** If one track pauses while the other keeps arriving, playback stops once about 64 MiB of the other track is queued, with no error and no end. SE4-P13's tests put that at about 21 s at 25 Mbit/s; it was not measured again.
+- **Plain source reader, end of a live RTSP session.** The end is reported as a network error so that players retry, and the pictures still queued are dropped. SE4-P13's numbers were not measured again.
+- **HTTP `Content-Range: Bytes …`.** A range unit with a capital B is valid but not recognised, so the file isn't known to end and can stall at the 64 MiB bound.
+- **HTTP with an empty `Content-Encoding:` header.** Such an answer is treated as one of unknown size, so it falls under the 64 MiB bound. That is the likely cause of the stall SE4-P13 measured (at about 10.6 s); it is a conclusion from the source, not a new run.
+- **Live HTTP streams that end in an error** lose their last pictures in the plain source reader. The size was not measured again.
+- **An error answer labelled as gzip** (a 4xx or 5xx status with a Content-Length and no chunking) made the read spin until its deadline in SE4-P13, measured in FFmpeg only. Whether this build still does it couldn't be settled by reading.
+- **Inputs that cannot be shown to end keep the 64 MiB bound.** For example: MXF, RealMedia, NUT, WTV and DV files; chunked, compressed or close-delimited HTTP answers (except a kept-alive chunked 206 with one valid range and a total); malformed answers; HLS with an unfinished playlist; RTSP; RTMP, which is new in this group; and ffconcat lists. On such an input, a track that ends or pauses with about 64 MiB of the other track still ahead stalls: picture and sound stop with no error and no end. Several of these cases are inferred and have not been run: there is no run of a live HTTP gap of that size and no stock run of the ffconcat case. A live HLS stream whose sound track ends was measured: at about 25 Mbit/s, playback stopped 0.7 s after the sound ended and did not go on, while stock GE-Proton11-19 paused for about 10 s and then played on.
+- **A live HTTP feed without a length that the server closes cleanly ends** instead of rejoining. A connection reset still rejoins.
+- **Memory.** SE4-P13 used more memory than stock GE-Proton11-14 in its tests. This build was measured in single runs beside GE-Proton11-19, as the growth during a run. It grew more in some: 32 against 9 MiB with bursts of skips over HTTP, 44 against 12 MiB with four players. It grew less or the same in others: 224 against 255 MiB in a 90-second HLS film, 232 against 233 MiB over HTTP. With one run each, this is only a hint. It was not compared with SE4-P13.
+- **Speed 0 on a running session.** A program that sets rate 0 on a running session without pausing it hears the queued sound play out and then silence, with the clock stopped, until the rate returns. This was described for SE4-P13 and not checked again.
+
+**New in this list**
+
+- **MP3 decoded by a program itself.** In our tests the times of the sound are right at full and half rate, apart from a possible small shift of the first block (see the next point). At a quarter of the rate, with ten frames handed over at a time and a time given only with the first, the sound can come up to about 0.6 s early. SE4-P13 and SE3 put the sound about 2 to 2.6 s early in every case tested, because they start at 0 instead of the time the program gives. By reading of the source, a program that gives a time with only some of its data can get times after a skip that ignore the skip; GE-Proton11-19 never uses the times such a program gives.
+- **MP3 at 24 kHz or less, and at half or a quarter of the rate.** The first block of sound is dated slightly late: 26 ms at 22.05 kHz, at most 72 ms by calculation. At half or a quarter of the rate, also at 44.1 and 48 kHz, it can be up to about 80 ms, by calculation; this is new in this build.
+- **HLS lists that are incomplete or broken.** An empty sound list is skipped; if there is no other sound, opening fails on purpose. If the list doesn't name the codecs and picture size of every quality, it is opened whole: a first part that can't be loaded then ends the opening, and the length comes from the first quality only. If the chosen quality's address can't be opened at all, or its own list loads but its parts fail, the stream doesn't play (see "Known issues"). Only the sound group of the chosen quality is kept; all languages in that group stay. All by reading of the source.
+- **A failed read without the error flag.** When a synchronous read fails because the request for a sample failed, the call returns the failure but doesn't set `MF_SOURCE_READERF_ERROR`.
+- **Sound about 2 s off after a skip.** A gap of just over 2 s in one track can be taken out of that track after a skip, so the sound can end up about 2 s away from the picture. The size in this build was not measured.
+- **Reading a track that is turned off** gives an error at once, also if the track is turned off before its read has begun. A program that stops at any error could stop playing (see "Known issues").
+- **Windows Media over HTTP:** if the picture is turned off for a while and on again, sound and picture can stay 3 to 12 s apart until the next skip.
+- **Seeking in Windows Media, VC-1 and damaged files with track changes** can leave sound and picture apart. By reading and a model only.
+- **Programs that drive the session or its clock directly.** Starting a session again at speed 0 without a position can move the clock past the kept position; stopping the clock directly after a skip while the session runs can set it back to 0 on restart; an own clock that accepts a start but refuses a restart gives an error when playback goes on after buffering or after the program paused the clock. A failed memory allocation can let a seek retried from the error handler clear its seeking state too early. All by reading of the source.
+- **The end of a run.** A replay asked for during the final sound flush restarts without an end for the run before; the program gets one end when the replay finishes. A skip into the last picture or two can report the end one run late, mostly in films without sound.
+- **The time shown.** Just before the end it can read 0 for a moment (at most 4.2 ms); at the end it can read up to 0.02 s more than the length; after 100 very quick skips it jumps once by about 1.8 s. If the time is first read more than 5 s after the last skip target, it is computed from the wall clock and can stay wrong until the next skip when playback stalls or the speed isn't 1.
+- **A live stream without sound** also gets the default speed that a program has set.
+- **Closing a player as its sound starts or stops** can signal an event handle that is already closed (see "Known issues"). SE4-P13's patch 0048, which has this code, is byte for byte the same.
+- **Closing a media session right after setting a playback configuration** can keep that configuration in memory.
 
 ## Diagnostics
 
-The media engine and the audio renderer print WARN and ERR lines on the
-`mfplat` channel for slow application callbacks, long engine-lock holds or
-waits, and slow audio-driver calls (100 ms or more is a WARN, one second or
-more an ERR). When reporting a problem, run with `WINEDEBUG=warn+mfplat` and
-read [TESTING.md](TESTING.md) first for what to redact.
+The audio renderer prints a line on the `mfplat` channel when a call to the
+audio driver is slow: a WARN from 100 ms, an ERR from one second. SE4-P13's
+lines for slow application callbacks and engine-lock holds are not in SE4-P20.
+When reporting a problem, run with `WINEDEBUG=warn+mfplat` and read
+[TESTING.md](TESTING.md) first for what to redact.

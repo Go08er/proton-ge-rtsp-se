@@ -446,6 +446,55 @@ class DirMemberChecks(unittest.TestCase):
         self.assertNotEqual(self.check([self.state, self.driver], field=only).returncode, 0)
 
 
+
+class DirMemberMultiChecks(unittest.TestCase):
+    """SE4-P20 on GE-Proton11-19: several dir-member skips in one directory (there: 0149 and 0153 to 0158 of ge-video-rework).
+    The directory's other members are the applied ones; no skipped member may be expected in the log as applied."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='rtsp-ge-skip-multi-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.fx = DirFixture(self.tmp.name)
+        self.rels = ('patches/protonfixes/0002-b.patch', DIR_REL)
+        self.field = ','.join(rel + ':' + sha((rel.rsplit('/', 1)[1] + '\n').encode()) for rel in self.rels)
+        proc, self.text = self.fx.generate(self.field)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.driver = self.root / 'generated.sh'
+        self.state = self.root / 'state.tsv'
+        self.log = self.root / 'patch-driver.log'
+        self.state.write_text('pin_id\tx\nge_skipped_patches\t' + self.field + '\nge_skipped_patch_forms\t'
+                              + ','.join(rel + '=dir-member' for rel in self.rels) + '\n')
+
+    def write_log(self, skipped, applied):
+        self.log.write_text(''.join('WINE: -RTSP- skipping GE patch (pinned deviation): %s\n' % rel for rel in skipped)
+                            + ''.join('WINE: -RTSP- applying GE patch (skip-aware directory): patches/protonfixes/%s\n' % m
+                                      for m in applied))
+
+    def check(self):
+        cfg = self.root / 'pin.env'
+        cfg.write_text(base_config('PIN_GE_SKIP_PATCHES=' + self.field + '\n'))
+        return shell('PINNED_GE_CONFIG="$1"; pinned_ge_load_config; shift; pinned_ge_require_ge_skip_state "$@"',
+                     str(cfg), *map(str, (self.state, self.driver, self.log, self.root)))
+
+    def test_generated_driver_skips_both(self):
+        self.assertEqual(self.text.count('skipping GE patch (pinned deviation)'), 2)
+        self.assertEqual(self.text.count('"../patches/protonfixes//"*)'), 1)
+        for rel in self.rels:
+            self.assertEqual(self.text.count('"../patches/protonfixes//' + rel.rsplit('/', 1)[1] + '")'), 1)
+
+    def test_log_with_only_the_other_member_applied_passes(self):
+        self.write_log(self.rels, ['0001-a.patch'])
+        ok = self.check()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_log_drift_is_refused(self):
+        for skipped, applied in ((self.rels, ['0001-a.patch', '0002-b.patch']),
+                                 (self.rels, []),
+                                 (self.rels[1:], ['0001-a.patch']),
+                                 (self.rels + self.rels[:1], ['0001-a.patch'])):
+            self.write_log(skipped, applied)
+            self.assertNotEqual(self.check().returncode, 0, (skipped, applied))
+
 class PinLoader(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='rtsp-ge-skip-pin-')

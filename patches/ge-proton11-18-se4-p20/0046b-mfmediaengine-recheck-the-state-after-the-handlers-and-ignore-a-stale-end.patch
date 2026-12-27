@@ -1,0 +1,495 @@
+Subject: [SE4-P18] mfmediaengine: re-check the state after the application's handlers, and ignore a stale end
+
+This is the salvage of 0046 ("mfmediaengine: never call the application
+with the engine lock held") for the stock lock model. 0046 is no longer in
+the series: the engine has no outbox, no delivery lock and no lock
+diagnostics, and calls IMFMediaEngineNotify::EventNotify directly. It holds
+engine->cs for a notification wherever GE-Proton11-16 holds it for that
+notification. engine->cs is a recursive critical section, so a handler that
+calls back into the engine runs that call on the same thread, under its
+caller, and the call has changed the engine's state by the time the
+handler returns. The four notification sites that the series puts into
+the session event handler raise after the lock is released (item 7).
+
+Items 1 to 5 are 0046's changes that a concrete sequence needs under that
+model as well; item 6 is new, and item 7 applies 0046's rule to those four
+sites. Each is listed with its sequence.
+
+1. MESessionTopologyStatus (0046's check after LOADEDMETADATA). The session
+   work-queue thread handles the ready topology with engine->cs held and
+   raises DURATIONCHANGE and LOADEDMETADATA. The LOADEDMETADATA handler
+   calls SetSource(B), or Shutdown(); it runs on the same thread, and
+   SetSource() sets the ready state to HAVE_NOTHING and starts B's load.
+   Before this change, the code that followed set HAVE_ENOUGH_DATA and
+   raised LOADEDDATA and CANPLAY: the application saw CANPLAY, and
+   GetReadyState() returned HAVE_ENOUGH_DATA, for B, which had not been
+   opened. Now nothing after LOADEDMETADATA is done when the source is no
+   longer current.
+
+2. MESessionStarted (0046's reading of the pending seek after the SEEKED
+   and TIMEUPDATE handlers). The handler of a completed seek runs on the
+   session work-queue thread with the lock held.
+   a. The application calls SetCurrentTime(10), then SetCurrentTime(20)
+      while the first seek runs; 20 becomes the pending seek. The Started
+      event of the seek to 10 raises SEEKED, and its handler calls
+      SetCurrentTime(30), which starts a seek to 30 at once. Before, the
+      pending seek (20) had been read before the handlers, and was queued
+      behind 30 when they returned: playback ended up at 20, an older
+      request than the application's last one. Now the pending seek is
+      read only after the handlers, and not at all when a handler started a
+      seek: that seek is the newest request.
+   b. The SEEKED handler calls SetSource(B). Before, unless another seek
+      was pending, the code that followed restarted the session, whose
+      topology is still the replaced source's until B's is installed: the
+      old source played again from position 0, B's pending start position
+      was used up by that start, and B's PLAY_PENDING state was cleared.
+      Now nothing more is done for a source the handlers replaced.
+
+3. MEBufferingStarted and MEBufferingStopped (0046's two re-checks). A
+   finite source with a duration (a file over HTTP, HLS VOD) plays; the
+   session work-queue thread handles MEBufferingStarted, sets the buffering
+   state and raises BUFFERINGSTARTED (without the lock, item 7). The
+   handler calls SetCurrentTime(GetDuration()). That seek ends playback on
+   the same thread before the handler returns: it raises ENDED, sets the
+   ended state, and clears WAITING and buffering. Before, the code that
+   followed set WAITING and raised WAITING after ENDED; with WAITING set, a
+   later Play() raises PURGEQUEUEDEVENTS and WAITING and does nothing else,
+   so the application cannot replay the ended source. (After
+   MEBufferingStopped the same handler made it raise PLAYING after ENDED.)
+   Now WAITING and PLAYING follow the buffering event only when buffering
+   is still what the event set and playback has not ended in the handler.
+   The same check covers a change made by another thread while the lock is
+   released for the buffering event.
+
+4. MESessionEnded, and a seek while paused (0046's stale-end guard and its
+   clearing of the ended state). This is not about the lock: the session
+   thread races the application's thread under either lock model. Near the
+   end of a source the application calls Pause() and then SetCurrentTime(t)
+   on its own thread; the paused seek records t as the pending start
+   position. The session had already queued MESessionEnded, and its
+   work-queue thread handles it next. Before, the end set the ended state
+   and raised ENDED after the seek: IsEnded() returned TRUE,
+   GetCurrentTime() returned the duration instead of t, and with looping on
+   the loop's seek to 0 replaced t. In the other order (the end handled
+   while paused, the seek after it) the ended state outlived the seek, with
+   the same IsEnded() and GetCurrentTime(). Now an end that arrives while
+   paused with a pending start position does not end playback (it still
+   ends buffering), and a seek while paused clears the ended state.
+
+5. SetSource() (0046's move of PURGEQUEUEDEVENTS after the new state is
+   complete). SetSource() raised PURGEQUEUEDEVENTS before it set any of
+   the new source's state, and the handler's calls ran against the old
+   source's.
+   a. Source A is loaded and paused (network state IDLE). The application
+      calls SetSource(B), and its PURGEQUEUEDEVENTS handler calls
+      SetAutoPlay(TRUE). SetAutoPlay() saw A's IDLE network state and
+      called Play(), which ran against A's state: it cleared the paused
+      state and raised PLAY and WAITING, and SetSource() then gave B the
+      state of a playing engine.
+   b. Source A is paused at its end. The application calls SetSource(B),
+      and the handler calls Pause(). Pause() saw A paused and only dropped
+      the request; SetSource() then computed B's start from A's ended
+      state, and B played although Pause() was the last request.
+   Now SetSource() sets the new source's whole state (the ready and network
+   states, the paused and pending-start state it derives from the old
+   source's, and the pending source) and only then raises
+   PURGEQUEUEDEVENTS, as 0046 did. SetAutoPlay() sees no source and only
+   sets the flag, and B is loaded as SetSource() decided; Pause() takes
+   effect for B, which is loaded without starting.
+
+6. Play() (new). Play() raises PURGEQUEUEDEVENTS before it clears the
+   paused state, and then PLAY; both handlers run inside Play().
+   a. Source A is paused. The application calls Play(), and its
+      PURGEQUEUEDEVENTS handler calls SetSource(B). SetSource() read the
+      paused state that Play() had not cleared yet, and loaded B paused
+      (scrubbing at its first frame) although Play() was called;
+      GE-Proton11-16 plays B there. The same holds when an extension
+      completes B's load inside SetSource(), so that B is installed and
+      scrubbing before the handler returns.
+   b. The PURGEQUEUEDEVENTS or the PLAY handler calls SetSource(NULL).
+      Play() went on, set the waiting state and raised WAITING for a
+      source that was gone; the waiting state stayed set, and a later
+      Play() took the waiting branch: it raised neither PLAY nor started
+      anything.
+   c. The PURGEQUEUEDEVENTS handler calls Shutdown(). Play() went on and
+      raised PLAY after the shutdown.
+   Now Play() re-checks after each of the two handlers, and stops after a
+   handler that shut the engine down or replaced the source. After the
+   PURGEQUEUEDEVENTS handler, the request stands for the new source: it
+   gets the state SetSource() gives the source of a playing engine (not
+   paused or ended, and its start pending), so B plays when its load
+   completes, or, if the load has completed and B scrubs at its first
+   frame, when that scrub ends, as for a Play() while scrubbing. After
+   SetSource(NULL) nothing is left waiting. PLAY still reports the
+   request, as in GE-Proton11-16 (unless the handler's own Play() reported
+   it and left the engine waiting); WAITING is not raised. The PLAY
+   handler runs after Play() has cleared the paused state, so a
+   SetSource() in it has given the new source the state of a playing
+   engine already: after it Play() only stops, and a Pause() that the
+   handler makes after its SetSource() takes effect.
+
+7. The four notification sites that the series puts into the session
+   event handler raise after engine->cs is released: BUFFERINGSTARTED and
+   BUFFERINGENDED (which GE-Proton11-16 raises without the lock as well),
+   WAITING or PLAYING after them, ERROR for MEError, and ERROR for a failed
+   MESessionTopologySet (GE-Proton11-16 raises none of these three). The
+   state is set, and the error code and status are taken, under the lock;
+   the notification follows the release. With the lock held, a handler that
+   waits for another thread that calls the engine (one that marshals
+   synchronously to the application's own thread, for example) deadlocks,
+   and an ERROR handler's Shutdown() would shut the source down with the
+   lock still held. Session events are handled one at a time, so no other
+   session event runs while the lock is released. Another thread can
+   replace the source between the release and the notification; 0051b's
+   "Limit" paragraph describes that window.
+
+Nothing else of 0046 is kept: not its outbox and delivery, its delivery
+lock and 10 ms grace, its diagnostics, the calls into
+IMFMediaEngineExtension with the lock dropped, nor Shutdown()'s closing of
+the outbox. The re-checks after LOADSTART and after PURGEQUEUEDEVENTS in
+SetSource() predate 0046 and are unchanged. PLAYING after a start and ENDED
+at the end of the presentation stay raised after the lock is released, as
+before 0046 and as in GE-Proton11-16. media_engine_source_is_current() moves
+above the session event handler, which now uses it.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -851,6 +851,11 @@ static void media_engine_set_flag(struct
+         engine->flags &= ~mask;
+ }
+ 
++static BOOL media_engine_source_is_current(struct media_engine *engine, UINT64 generation)
++{
++    return !(engine->flags & FLAGS_ENGINE_SHUT_DOWN) && generation == engine->source_generation;
++}
++
+ static inline struct media_engine *impl_from_IMFMediaEngineEx(IMFMediaEngineEx *iface)
+ {
+     return CONTAINING_RECORD(iface, struct media_engine, IMFMediaEngineEx_iface);
+@@ -1075,7 +1080,7 @@ static BOOL media_engine_handle_ended(st
+ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct media_engine *engine = impl_from_session_events_IMFAsyncCallback(iface);
+-    BOOL playing_event, ended_event = FALSE;
++    BOOL playing_event = FALSE, ended_event = FALSE;
+     BOOL start_pending = FALSE, restart_playback = FALSE;
+     IMFMediaEvent *event = NULL;
+     MediaEventType event_type;
+@@ -1109,6 +1114,7 @@ static HRESULT WINAPI media_engine_sessi
+             BOOL started = event_type == MEBufferingStarted;
+             DWORD characteristics = 0;
+             UINT64 generation;
++            BOOL was_ended, notify_playback_state = FALSE;
+             MFCLOCK_STATE state;
+             IMFMediaEvent_GetValue(event, &source);
+             EnterCriticalSection(&engine->cs);
+@@ -1116,14 +1122,21 @@ static HRESULT WINAPI media_engine_sessi
+                     || engine->presentation.generation != engine->source_generation
+                     || (engine->flags & (FLAGS_ENGINE_SHUT_DOWN | FLAGS_ENGINE_SOURCE_PENDING))) goto buffering_done;
+             generation = engine->source_generation;
++            was_ended = !!(engine->flags & FLAGS_ENGINE_IS_ENDED);
+             engine->buffering = started;
+             engine->last_video_tick_clock = MINLONGLONG; engine->last_video_tick_time = 0;
++            LeaveCriticalSection(&engine->cs);
+             IMFMediaEngineNotify_EventNotify(engine->callback, started ?
+                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
+-            /* Notifications can replace the source or change user intent. */
+-            if (generation == engine->source_generation && engine->playback_requested
++            EnterCriticalSection(&engine->cs);
++            /* Notifications can replace the source or change user intent. The buffering event is raised without the
++             * lock, as upstream raises it: its handler, or another thread meanwhile, may have replaced the source or
++             * changed the request, and what follows depends on the state now. A seek to the end in the handler ends
++             * playback (and buffering) before the handler returns, and must not be followed by WAITING or PLAYING. */
++            if (generation == engine->source_generation && engine->buffering == started && engine->playback_requested
+                     && !(engine->flags & (FLAGS_ENGINE_SHUT_DOWN | FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_PAUSED
+-                    | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_SCRUBBING)))
++                    | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_SCRUBBING))
++                    && (was_ended || !(engine->flags & FLAGS_ENGINE_IS_ENDED)))
+             {
+                 if (started || (SUCCEEDED(IMFPresentationClock_GetState(engine->clock, 0, &state)) && state == MFCLOCK_STATE_RUNNING))
+                 {
+@@ -1133,23 +1146,28 @@ static HRESULT WINAPI media_engine_sessi
+                     if (!engine->presentation.source || FAILED(IMFMediaSource_GetCharacteristics(
+                             engine->presentation.source, &characteristics))
+                             || !(characteristics & MFMEDIASOURCE_IS_LIVE))
+-                        IMFMediaEngineNotify_EventNotify(engine->callback, started ? MF_MEDIA_ENGINE_EVENT_WAITING : MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
++                        notify_playback_state = TRUE;
+                 }
+             }
+ buffering_done:
+             LeaveCriticalSection(&engine->cs);
++            /* Raised without the lock, as the buffering event, once the state is set. */
++            if (notify_playback_state)
++                IMFMediaEngineNotify_EventNotify(engine->callback, started ? MF_MEDIA_ENGINE_EVENT_WAITING : MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
+             PropVariantClear(&source);
+             break;
+         }
+         case MESessionTopologyStatus:
+         {
+             UINT32 topo_status = 0;
++            UINT64 generation;
+ 
+             IMFMediaEvent_GetUINT32(event, &MF_EVENT_TOPOLOGY_STATUS, &topo_status);
+             if (topo_status != MF_TOPOSTATUS_READY)
+                 break;
+ 
+             EnterCriticalSection(&engine->cs);
++            generation = engine->source_generation;
+ 
+             media_engine_apply_volume(engine);
+ 
+@@ -1160,34 +1178,53 @@ buffering_done:
+             media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE, 0, 0);
+             media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 0, 0);
+ 
+-            engine->ready_state = MF_MEDIA_ENGINE_READY_HAVE_ENOUGH_DATA;
++            /* The handlers see the metadata state, and may replace the source or shut the engine down: they run on
++             * this thread with the lock held, and SetSource() or Shutdown() has taken effect when they return. The
++             * ready state and the events that follow are the old source's then. */
++            if (media_engine_source_is_current(engine, generation))
++            {
++                engine->ready_state = MF_MEDIA_ENGINE_READY_HAVE_ENOUGH_DATA;
+ 
+-            media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, 0, 0);
+-            media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 0);
++                media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, 0, 0);
++                media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 0);
+ 
+-            if (engine->flags & FLAGS_ENGINE_SCRUBBING)
+-                media_engine_set_rate(engine, FALSE, 0.0);
++                if (engine->flags & FLAGS_ENGINE_SCRUBBING)
++                    media_engine_set_rate(engine, FALSE, 0.0);
++            }
+ 
+             LeaveCriticalSection(&engine->cs);
+ 
+             break;
+         }
+         case MESessionStarted:
++        {
++            UINT64 generation;
++
+             EnterCriticalSection(&engine->cs);
++            generation = engine->source_generation;
+             if (engine->flags & FLAGS_ENGINE_SEEKING)
+             {
+-                double next_seek = engine->next_seek;
+-                double current_seek = engine->current_seek;
+-
+-                engine->current_seek = NAN;
+-                engine->next_seek = NAN;
+                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_IS_ENDED, FALSE);
+                 IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
+                 IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
+-                if (isfinite(next_seek) && (!isfinite(current_seek) || fabs(next_seek - current_seek) > 0.001))
+-                    media_engine_set_current_time(engine, next_seek);
+-                else if (!(engine->flags & (FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_SCRUBBING)))
+-                    restart_playback = TRUE;
++                /* What follows depends on the handlers, which run on this thread with the lock held: they may
++                 * pause, seek or replace the source, and it has taken effect when they return. A seek they started
++                 * is the newest request: leave it alone, and read the pending seek only now, so that no older
++                 * request replaces it. Nothing more is done for a source they replaced. */
++                if (!media_engine_source_is_current(engine, generation))
++                    goto started_done;
++                if (!(engine->flags & FLAGS_ENGINE_SEEKING))
++                {
++                    double next_seek = engine->next_seek;
++                    double current_seek = engine->current_seek;
++
++                    engine->current_seek = NAN;
++                    engine->next_seek = NAN;
++                    if (isfinite(next_seek) && (!isfinite(current_seek) || fabs(next_seek - current_seek) > 0.001))
++                        media_engine_set_current_time(engine, next_seek);
++                    else if (!(engine->flags & (FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_SCRUBBING)))
++                        restart_playback = TRUE;
++                }
+             }
+ 
+             /* A Start queued behind a failed topology fails too; do not follow the
+@@ -1203,13 +1240,21 @@ buffering_done:
+             if (restart_playback && !(engine->flags & FLAGS_ENGINE_SEEKING))
+                 media_engine_start_playback(engine);
+             TRACE("Session started, notify playing %u, flags %#x.\n", playing_event, engine->flags);
++started_done:
+             LeaveCriticalSection(&engine->cs);
+             if (playing_event)
+                 media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
+             break;
++        }
+         case MESessionEnded:
+             EnterCriticalSection(&engine->cs);
+-            ended_event = media_engine_handle_ended(engine);
++            /* The ended state belongs to the run that ended; a new position request clears it, and an end that
++             * arrives while a new position is pending is stale: it must not set the state. It still ends
++             * buffering, as handling an end does. */
++            if ((engine->flags & FLAGS_ENGINE_PAUSED) && engine->presentation.start_position.vt == VT_I8)
++                engine->buffering = FALSE;
++            else
++                ended_event = media_engine_handle_ended(engine);
+             LeaveCriticalSection(&engine->cs);
+             if (ended_event)
+                 IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 0);
+@@ -1217,6 +1262,7 @@ buffering_done:
+ 
+         case MESessionTopologySet:
+         {
++            MF_MEDIA_ENGINE_ERR error_code = MF_MEDIA_ENGINE_ERR_NOERROR;
+             HRESULT status;
+ 
+             /* A format nothing can decode or render fails topology resolution.
+@@ -1240,10 +1286,12 @@ buffering_done:
+                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING
+                         | FLAGS_ENGINE_PLAY_PENDING | FLAGS_ENGINE_PAUSE_PENDING
+                         | FLAGS_ENGINE_WAITING | FLAGS_ENGINE_SCRUBBING, FALSE);
+-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR,
+-                        engine->error_code, status);
++                error_code = engine->error_code;
+             }
+             LeaveCriticalSection(&engine->cs);
++            /* Raised without the lock, with the values set under it. */
++            if (error_code != MF_MEDIA_ENGINE_ERR_NOERROR)
++                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, error_code, status);
+             break;
+         }
+ 
+@@ -1289,9 +1337,10 @@ buffering_done:
+             media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING
+                     | FLAGS_ENGINE_PLAY_PENDING | FLAGS_ENGINE_PAUSE_PENDING
+                     | FLAGS_ENGINE_WAITING | FLAGS_ENGINE_SCRUBBING, FALSE);
++            LeaveCriticalSection(&engine->cs);
++            /* Raised without the lock, with the values set under it. */
+             IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR,
+                     error_code, error);
+-            LeaveCriticalSection(&engine->cs);
+ 
+             PropVariantClear(&source);
+             break;
+@@ -1627,11 +1676,6 @@ static HRESULT media_engine_create_video
+     return hr;
+ }
+ 
+-static BOOL media_engine_source_is_current(struct media_engine *engine, UINT64 generation)
+-{
+-    return !(engine->flags & FLAGS_ENGINE_SHUT_DOWN) && generation == engine->source_generation;
+-}
+-
+ /* must be called with engine->cs held */
+ static void media_engine_clear_presentation(struct media_engine *engine)
+ {
+@@ -2244,10 +2288,6 @@ static HRESULT media_engine_set_source(s
+ 
+     engine->ready_state = MF_MEDIA_ENGINE_READY_HAVE_NOTHING;
+ 
+-    IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
+-    if (!media_engine_source_is_current(engine, generation))
+-        return S_OK;
+-
+     start_pending = !(engine->flags & FLAGS_ENGINE_PAUSED) || (engine->flags & FLAGS_ENGINE_IS_ENDED);
+     engine->playback_requested = start_pending;
+ 
+@@ -2269,6 +2309,15 @@ static HRESULT media_engine_set_source(s
+             | FLAGS_ENGINE_SEEKING, FALSE);
+     media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED, !start_pending);
+     media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, start_pending);
++    if (url || bytestream)
++        media_engine_set_flag(engine, FLAGS_ENGINE_SOURCE_PENDING, TRUE);
++
++    /* The handler runs on this thread with the lock held. It may replace the source, ask for playback or a pause
++     * (Play(), Pause()), or shut the engine down. It is raised once the new state is complete, so that what it does
++     * sees the new source pending, and the state is revalidated after it. */
++    IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
++    if (!media_engine_source_is_current(engine, generation))
++        return S_OK;
+ 
+     if (!url && !bytestream)
+     {
+@@ -2279,8 +2328,6 @@ static HRESULT media_engine_set_source(s
+ 
+     if (url || bytestream)
+     {
+-        media_engine_set_flag(engine, FLAGS_ENGINE_SOURCE_PENDING, TRUE);
+-
+         if (engine->extension)
+             origin = MEDIA_ENGINE_LOAD_EXTENSION;
+         else if (bytestream)
+@@ -2742,6 +2789,7 @@ static HRESULT media_engine_set_current_
+     if (IMFMediaEngineEx_IsPaused(&engine->IMFMediaEngineEx_iface))
+     {
+         engine->presentation.start_position = position;
++        media_engine_set_flag(engine, FLAGS_ENGINE_IS_ENDED, FALSE);
+         engine->last_committed_seek = seektime;
+         engine->video_preroll_time = seektime * 10000000;
+         engine->last_committed_seek_time = GetTickCount();
+@@ -3069,12 +3117,36 @@ static HRESULT WINAPI media_engine_SetLo
+     return S_OK;
+ }
+ 
++/* Play() raises PURGEQUEUEDEVENTS before it clears the paused state, and the handler runs on this thread with the lock held.
++ * Returns whether Play() goes on after it: not when the handler shut the engine down, nor when it replaced the source, as
++ * what Play() would raise or start next is about the replaced source. The request then stands for the new source. The
++ * handler's SetSource() gave the new source the state of a paused engine; it gets the state SetSource() gives the source of
++ * a playing engine instead: not paused or ended, and its start pending. The start waits for the load; or, when the load has
++ * completed already (an extension that completes it at once) and the new source scrubs at its first frame, for the end of
++ * that scrub, as for a Play() while scrubbing. set_source() clears the scrubbing state, so here it is the new source's. */
++static BOOL media_engine_play_continues(struct media_engine *engine, UINT64 generation)
++{
++    if (media_engine_source_is_current(engine, generation))
++        return TRUE;
++    if (!(engine->flags & FLAGS_ENGINE_SHUT_DOWN))
++    {
++        media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED, FALSE);
++        if (engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING))
++        {
++            engine->playback_requested = TRUE;
++            media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
++        }
++    }
++    return FALSE;
++}
++
+ static HRESULT WINAPI media_engine_Play(IMFMediaEngineEx *iface)
+ {
+     struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
+     HRESULT hr = S_OK;
+     DWORD characteristics = 0;
+     BOOL is_live = FALSE;
++    UINT64 generation;
+ 
+     EnterCriticalSection(&engine->cs);
+     TRACE("%p enter flags %#x ready %u network %u.\n", iface, engine->flags, engine->ready_state,
+@@ -3084,13 +3156,25 @@ static HRESULT WINAPI media_engine_Play(
+         hr = MF_E_SHUTDOWN;
+     else
+     {
++        generation = engine->source_generation;
+         engine->playback_requested = TRUE;
+         media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
++        if (!media_engine_play_continues(engine, generation))
++        {
++            /* PLAY reports the request, which stands for the new source: not after a shutdown, nor when a Play() in
++             * the handler has reported it already and the engine waits. */
++            if (!(engine->flags & (FLAGS_ENGINE_SHUT_DOWN | FLAGS_ENGINE_WAITING)))
++                media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
++            goto done;
++        }
+ 
+         if (!(engine->flags & FLAGS_ENGINE_WAITING))
+         {
+             media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED, FALSE);
+             media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
++            /* PAUSED is cleared before PLAY, so a SetSource() in its handler has given the new source the request. */
++            if (!media_engine_source_is_current(engine, generation))
++                goto done;
+ 
+             if (engine->flags & FLAGS_ENGINE_SEEKING)
+                 media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
+@@ -3114,6 +3198,7 @@ static HRESULT WINAPI media_engine_Play(
+             media_engine_notify_live_event(engine, MF_MEDIA_ENGINE_EVENT_WAITING, 0, 0);
+     }
+ 
++done:
+     TRACE("%p leave hr %#lx flags %#x ready %u network %u.\n", iface, hr, engine->flags,
+             engine->ready_state, engine->network_state);
+     LeaveCriticalSection(&engine->cs);

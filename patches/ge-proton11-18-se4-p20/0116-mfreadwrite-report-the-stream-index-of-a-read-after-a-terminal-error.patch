@@ -1,0 +1,80 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P15] mfreadwrite: report the stream index of a read after a terminal error
+
+0005 ("mfreadwrite retain reader error layout and origin contract") gives
+IMFSourceReader::ReadSample() a terminal-error branch. Once a request to
+the source has failed, every later read returns the stored error with
+MF_SOURCE_READERF_ERROR and no sample, without reading again. That branch
+never writes *actual_index, so the caller keeps whatever it had there.
+Wine's mfreadwrite test sets it to ~0 before each of the three reads that
+follow the first failed RequestSample, and reads 4294967295 instead of
+the stream index (tests/mfplat.c, "Unexpected index 4294967295" at the
+three ok(!actual_index, ...) checks of the "RequestSample failure." block).
+The status and the flags were already the ones the test expects.
+
+The branch now writes the index that the normal path reports for the same
+request. source_reader_read_sample() resolves a requested index with
+source_reader_get_stream_read_index() (the first audio or video stream, or
+the stream named) and reports the requested index itself when that fails.
+For MF_SOURCE_READER_ANY_STREAM it first takes the stream that is behind,
+when there is one, and otherwise reports
+MF_SOURCE_READER_INVALID_STREAM_INDEX. The new helper
+source_reader_get_terminal_read_index() does the same resolution under the
+reader lock, which the caller already holds. It only reads the reader's
+stream table; it starts nothing and requests nothing.
+
+Nothing else changes: the returned status, the flags and the sample are
+as before, and reads before a terminal error do not reach the branch. As
+the branch already does for the flags and the sample, it writes the index
+only when the caller passes a pointer.
+
+Applies on top of the SE4-P14 series (patches/series-ge-proton11-16-se4-p14).
+It is in the SE4-P15 series (patches/series-ge-proton11-16-se4-p15) and its
+pin (config/ge-proton11-16-se4-p15.env); its compile, build and runtime
+results are recorded with that pin, not here.
+
+Rebased onto GE-Proton11-18 and the reworked "mfreadwrite retain reader
+error layout and origin contract": only the line numbers changed. The
+terminal error still leaves every stream at STREAM_STATE_EOS without
+STREAM_FLAG_EOS_REPORTED, and source_reader_get_stream_behind() is
+unchanged, so the index is resolved as before.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -3772,6 +3772,26 @@
+     return hr;
+ }
+ 
++/* The stream index a read reports once the reader has a terminal error: the stream the read names, resolved as
++ * source_reader_read_sample() resolves it, or the requested index when it names no readable stream. Called with
++ * the reader lock held. */
++static DWORD source_reader_get_terminal_read_index(struct source_reader *reader, DWORD index)
++{
++    DWORD stream_index;
++
++    if (index == MF_SOURCE_READER_ANY_STREAM && !reader->flag_eos_for_all_streams
++            && SUCCEEDED(source_reader_get_stream_behind(reader, &stream_index)))
++        index = stream_index;
++
++    if (index == MF_SOURCE_READER_ANY_STREAM)
++        return MF_SOURCE_READER_INVALID_STREAM_INDEX;
++
++    if (SUCCEEDED(source_reader_get_stream_read_index(reader, index, &stream_index)))
++        return stream_index;
++
++    return index;
++}
++
+ static HRESULT WINAPI src_reader_ReadSample(IMFSourceReaderEx *iface, DWORD index, DWORD flags, DWORD *actual_index,
+         DWORD *stream_flags, LONGLONG *timestamp, IMFSample **sample)
+ {
+@@ -3790,6 +3810,7 @@
+     if (FAILED(reader->terminal_error))
+     {
+         hr = reader->terminal_error;
++        if (actual_index) *actual_index = source_reader_get_terminal_read_index(reader, index);
+         if (stream_flags) *stream_flags = MF_SOURCE_READERF_ERROR;
+         if (sample) *sample = NULL;
+     }

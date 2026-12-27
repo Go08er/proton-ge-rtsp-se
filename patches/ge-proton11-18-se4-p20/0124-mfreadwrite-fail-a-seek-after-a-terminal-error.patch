@@ -1,0 +1,46 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: fail a seek after a terminal error
+
+0005 ("mfreadwrite retain reader error layout and origin contract")
+gives the source reader a terminal error when its source fails (a failed
+sample request, an MEError, or a failed start of the source from an
+asynchronous read), and reads then fail with that error.
+IMFSourceReader::SetCurrentPosition() still accepted a seek after it,
+and such a seek may never end:
+
+- In synchronous mode it sets SOURCE_READER_SEEKING and starts the
+  source. A source that keeps its failure (winedmo keeps a demuxer
+  error) answers the new Start() only with another MEError, which no
+  longer changes the reader, so the next ReadSample() waits for the seek
+  forever. When only the reader is terminal and the source is healthy,
+  the seek completes and the next read fails at once.
+- In asynchronous mode it sets SOURCE_READER_ASYNC_SEEK_QUEUED. The
+  queued seek command sees the terminal error and returns without
+  starting the source, so the flag stays set, and a later Flush()
+  returns S_OK without ever calling OnFlush().
+
+A seek that passes SetCurrentPosition()'s earlier checks (seekability,
+the position and, in asynchronous mode, pending reads) now fails with
+the terminal error, under the reader lock, before it flushes the streams
+or sets any seek state. A seek
+accepted before the terminal error is unchanged:
+source_reader_set_terminal_error() clears both seek flags.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -3566,6 +3566,13 @@
+         }
+     }
+ 
++    /* A reader with a terminal error does not seek: its failed source may answer a new Start()
++     * only with another error, which ends nothing, so a later read would wait for the seek and a
++     * later Flush() would not complete. Fail the seek with the reader's error before anything is
++     * flushed or marked. */
++    if (SUCCEEDED(hr) && FAILED(reader->terminal_error))
++        hr = reader->terminal_error;
++
+     if (SUCCEEDED(hr))
+     {
+         for (i = 0; i < reader->stream_count; ++i)

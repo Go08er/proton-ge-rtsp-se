@@ -1,0 +1,44 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P13] mmdevapi: do not tear down the sound driver at process exit
+
+At process exit RtlExitUserProcess() terminates every other thread wherever it
+is, then LdrShutdownProcess() calls DllMain(DLL_PROCESS_DETACH) with
+lpvReserved set. mmdevapi then called the driver's process_detach, and
+winepulse's pulse_process_detach() disconnects and frees the libpulse context
+on the exiting thread. A terminated thread can have died inside winepulse,
+libpulse or glibc with a lock held: the internal lock of winepulse's
+pulse_cond (a main-loop thread killed inside pthread_cond_broadcast), a malloc
+arena lock, or pulse_mutex. The teardown then waits for that lock for ever
+(pthread_cond_broadcast from pa_context_set_state, or free() from
+context_unlink / context_free), the process never reaches its final
+NtTerminateProcess and never exits. Sometimes libpulse aborts instead
+(Assertion '!e->dead' failed in mainloop_io_free()).
+
+Captured with gdb on P8 and on the SE4-P9 series, with a probe that churns
+IAudioClient streams on worker threads while the main thread returns: in every
+hang the exiting thread is in pulse_process_detach(), called from this
+DllMain; the same futex word and pcs as the hangs at exit seen after media
+engine stress runs.
+
+When lpvReserved is set, do what Windows DLLs and the rest of Wine do
+(bcrypt, combase, crypt32, dinput, comctl32...): leave the sound server
+connection, the threads and the memory to the process exit. A FreeLibrary()
+of mmdevapi (lpvReserved NULL) still runs the full teardown.
+
+---
+diff --git a/dlls/mmdevapi/main.c b/dlls/mmdevapi/main.c
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -209,6 +209,12 @@
+             DisableThreadLibraryCalls(hinstDLL);
+             break;
+         case DLL_PROCESS_DETACH:
++            /* At process exit the other threads have already been terminated wherever they were, possibly
++             * inside the driver's or the sound library's code with one of their locks held (winepulse's
++             * pulse_mutex, its condition variable's internal lock, a malloc arena lock). The driver's
++             * teardown would then wait for that lock for ever and the process would never exit. The
++             * process is going away: leave the sound server connection and the memory to it. */
++            if (lpvReserved) break;
+             if (drvs.module_unixlib)
+             {
+                 wine_unix_call( process_detach, NULL );

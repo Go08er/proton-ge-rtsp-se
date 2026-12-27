@@ -282,7 +282,14 @@ def configure_patch_contract(series: Path) -> None:
                                          "ge-proton11-12-se4-p9/",
                                          "ge-proton11-12-se4-p10/",
                                          "ge-proton11-12-se4-p12/",
-                                         "ge-proton11-14-se4-p13/"))}
+                                         "ge-proton11-14-se4-p13/",
+                                         "ge-proton11-16-se4-p14/",
+                                         "ge-proton11-16-se4-p15/",
+                                         "ge-proton11-16-se4-p16/",
+                                         "ge-proton11-16-se4-p17/",
+                                         "ge-proton11-16-se4-p18/",
+                                         "ge-proton11-16-se4-p19/",
+                                         "ge-proton11-18-se4-p20/"))}
     if consolidated:
         if len(consolidated) != 1:
             raise SystemExit("replacement model cannot mix immutable GE11-9 candidates")

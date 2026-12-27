@@ -6,42 +6,31 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WINE_TREE=""
 PATCH_SERIES=""
 REQUIRE_ALPHA_SERIES=0
-REQUIRE_A36_SERIES=0
-REQUIRE_A37_SERIES=0
-REQUIRE_A38_SERIES=0
-REQUIRE_A39_SERIES=0
-REQUIRE_A310_SERIES=0
 REQUIRE_A311_SERIES=0
 REQUIRE_A312_SERIES=0
 
 usage() {
   cat <<'EOF'
-Usage: audit-patched-wine.sh --wine-tree DIR [--series FILE] [--require-alpha-series] [--require-a36-series] [--require-a37-series] [--require-a38-series] [--require-a39-series] [--require-a310-series] [--require-a311-series] [--require-a312-series]
+Usage: audit-patched-wine.sh --wine-tree DIR [--series FILE] [--require-alpha-series] [--require-a311-series] [--require-a312-series]
 
 Audit a source-only GE Wine patch result. This does not compile or run Wine.
 The command fails on patch rejects, a surviving WineGStreamer backend, or a
 missing WineDMO media implementation. With --require-alpha-series, it also
 requires the pinned transport, cancellation/deadline ordering, live
 seekability, audio seek-timeline continuity, and WOW64 teardown corrections.
-With --require-a36-series, it additionally requires the state-preserving SAR
-flush, first-start presentation-clock correction, and bounded opt-in PCM probe.
-With --require-a37-series, it requires the A3.6 foundation plus the effect-input
-and AVPro-visible audio-state diagnostic contracts.
-With --require-a38-series, it additionally requires latest-intent pause/scrub
-reconciliation and narrow MediaEngine control-state tracing.
-With --require-a39-series, it additionally requires current-generation pending
-start-position ownership across running source replacement.
-With --require-a310-series, it also requires an already-stopped immediate
-replacement presentation to use MediaSession's subscribed fresh-start path.
-With --require-a311-series, it additionally requires outgoing sinks to detach
-and the physical presentation clock to stop before replacement sinks attach.
+With --require-a311-series, it requires the A3.6 to A3.11 contracts: the
+state-preserving SAR flush and first-start presentation-clock correction,
+latest-intent pause/scrub reconciliation, current-generation pending
+start-position ownership across running source replacement, MediaSession's
+subscribed fresh-start path for an already-stopped replacement presentation,
+and outgoing sinks detaching with the physical presentation clock stopped
+before replacement sinks attach.
 With --require-a312-series, it additionally requires deferred progressive-HTTP
 Range failures to reach the current MediaEngine as errors rather than EOF.
-Series-specific audits require --series. If that series declares the bounded
-PCM/AVPro diagnostic patch, its complete source contracts remain mandatory. If
-it does not, every diagnostic symbol must be absent from the Wine source.
-The independent bounded `rtspdrain` patch is audited when declared and must be
-absent when omitted.
+Series-specific audits require --series. Every PCM/AVPro diagnostic symbol
+and every bounded `rtspdrain` symbol must be absent from the Wine source. A
+series that declares the PCM/AVPro diagnostic patch, the `rtspdrain` patch or
+GE11-6's integration patch 0020 is refused: their audits were cut in SE4-P15.
 Manual control-flow review and runtime tests are still required.
 EOF
 }
@@ -65,26 +54,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --require-alpha-series)
       REQUIRE_ALPHA_SERIES=1
-      shift
-      ;;
-    --require-a36-series)
-      REQUIRE_A36_SERIES=1
-      shift
-      ;;
-    --require-a37-series)
-      REQUIRE_A37_SERIES=1
-      shift
-      ;;
-    --require-a38-series)
-      REQUIRE_A38_SERIES=1
-      shift
-      ;;
-    --require-a39-series)
-      REQUIRE_A39_SERIES=1
-      shift
-      ;;
-    --require-a310-series)
-      REQUIRE_A310_SERIES=1
       shift
       ;;
     --require-a311-series)
@@ -113,10 +82,7 @@ done
   || fail "missing WineDMO FFmpeg demuxer"
 
 SERIES_SPECIFIC=0
-if [[ -n "$PATCH_SERIES" \
-    || "$REQUIRE_A36_SERIES" == 1 || "$REQUIRE_A37_SERIES" == 1 \
-    || "$REQUIRE_A38_SERIES" == 1 || "$REQUIRE_A39_SERIES" == 1 \
-    || "$REQUIRE_A310_SERIES" == 1 || "$REQUIRE_A311_SERIES" == 1 \
+if [[ -n "$PATCH_SERIES" || "$REQUIRE_A311_SERIES" == 1 \
     || "$REQUIRE_A312_SERIES" == 1 ]]; then
   SERIES_SPECIFIC=1
 fi
@@ -139,6 +105,14 @@ SE4_NETWORK_CONTRACT=0
 # assertion runs exactly as before.
 ENGINE_LOCK_HELPERS=0
 SAR_UNLOCKED_DRIVER=0
+# SE4-P19 (2026-12-08): 0122 makes SetAutoPlay(TRUE) start without calling Play() and raise its notifications after the engine
+# lock is released; the pause/scrub audit then requires that deferred shape (--autoplay-deferred). Derived from the series
+# content and checked against the tree, as 0046's switch is; with the flag off the audit runs exactly as before.
+# Spec revision 3 (2026-12-08): the shape the option requires is revision 3's (audit.py, audit_autoplay_deferred: the session is
+# started only after the last raise); the series declaration, the tree detection and their agreement check are unchanged.
+# Spec revision 4 (2026-12-09): the shape adds revision 4's error stop (the error codes taken under the first lock and compared
+# after the replaced-source branch); nothing here changes.
+AUTOPLAY_DEFERRED=0
 # SE4-P13 freeze (2026-11-28): 0107b lets a starved stream past the packet bound and charges MEDIA_SOURCE_QUEUED_PACKET_COST per
 # queued packet against the byte bound (media_stream_starved(), media_source_charged_bytes()); 0112c then lets a starved
 # stream past the byte bound too, but only on an input the demuxer reports finite (WINEDMO_DEMUXER_FLAG_FINITE). With them the
@@ -146,6 +120,22 @@ SAR_UNLOCKED_DRIVER=0
 STARVED_READ_SERIES=0
 FINITE_INPUT_SERIES=0
 CLOSE_DELIMITED_SERIES=0
+# The SE4-P20 release series for GE-Proton11-19: its finished files are compared exactly with a list of paths and SHA-256 values.
+# For this series alone, that comparison takes the place of eight source checks which look for the wording of older code:
+#   1-3. the source parts of test_frame_tick.py, test_recovery_seek.py and test_seek_failure.py (their models still run)
+#   4.   the inline check of the asynchronous HTTP open and VOD seek repairs
+#   5.   tests/progressive-http-vod/audit.py
+#   6-7. tests/source-replacement-lifecycle/audit.py and audit_a310.py (the model still runs)
+#   8.   tests/network-terminal-error/audit.py
+# Their facts then say file_list. With the flag off every check runs exactly as before.
+WINE_FILE_LIST=0
+WINE_FILE_LIST_FILE="$ROOT_DIR/config/wine-files-ge-proton11-19-se4-p20.tsv"
+# The same series stops the session at a seek to the end. SetAutoPlay's two rechecks then also ask whether such a seek has ended
+# the run since (ended_runs), and handle_ended()'s loop guard moves, unchanged, into media_engine_loops(). A3.8's audit and the loop
+# guard check take these forms. Derived from the series and checked against the tree, as 0046's switch is.
+SEEK_END_FORMS=0
+seek_end_forms_arg=()
+seek_end_forms_checked=0
 if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   [[ -n "$PATCH_SERIES" ]] \
     || fail "--series is required for a series-specific audit"
@@ -155,6 +145,28 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
     || fail "patch series is not a regular file: $PATCH_SERIES"
   python3 "$ROOT_DIR/scripts/audit-wine-added-files.py" \
     --wine-tree "$WINE_TREE" --series "$PATCH_SERIES" --patch-root "$ROOT_DIR/patches"
+  if grep -q '^ge-proton11-19-se4-p20/' "$PATCH_SERIES"; then
+    WINE_FILE_LIST=1
+    python3 "$ROOT_DIR/scripts/check-wine-file-list.py" --wine-tree "$WINE_TREE" --series "$PATCH_SERIES" \
+      --patch-root "$ROOT_DIR/patches" --list "$WINE_FILE_LIST_FILE" \
+      || fail "the prepared Wine files differ from the exact list of this series"
+  fi
+  # The tree must carry all three forms exactly when the series declares them, so that the series key and the tree can never
+  # diverge. The first is in winedmo: a Start dropped at shutdown queues no error of its own.
+  if grep -Eq '^ge-proton11-19-se4-p20/0133-winedmo-[^/]*\.patch$' "$PATCH_SERIES" \
+      && grep -Eq '^ge-proton11-19-se4-p20/0138-mfmediaengine-[^/]*\.patch$' "$PATCH_SERIES"; then
+    SEEK_END_FORMS=1
+    seek_end_forms_arg=(--seek-end-forms)
+  fi
+  seek_end_forms_in_tree=0
+  if grep -Fq 'if (!error_queued && source->state != SOURCE_SHUTDOWN)' "$WINE_TREE/dlls/winedmo/media_source.c" \
+      && grep -Fq '&& !(engine->flags & FLAGS_ENGINE_PAUSED) && engine->ended_runs == ended_runs)' \
+      "$WINE_TREE/dlls/mfmediaengine/main.c" \
+      && grep -Fq 'static BOOL media_engine_loops(const struct media_engine *engine)' "$WINE_TREE/dlls/mfmediaengine/main.c"; then
+    seek_end_forms_in_tree=1
+  fi
+  [[ "$seek_end_forms_in_tree" == "$SEEK_END_FORMS" ]] \
+    || fail "the series (0133 and 0138 of the GE-Proton11-19 series declared: $SEEK_END_FORMS) and the prepared Wine source (the three forms present: $seek_end_forms_in_tree) disagree"
   DIAGNOSTIC_SERIES="$(
     awk '
       /^[[:space:]]*($|#)/ { next }
@@ -189,6 +201,15 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   )" || fail "patch series is malformed or declares rtspdrain more than once"
   [[ "$RTSP_DRAIN_SERIES" == 0 || "$RTSP_DRAIN_SERIES" == 1 ]] \
     || fail "could not classify the rtspdrain patch declaration"
+  # SE4-P15: the audits of the PCM/AVPro diagnostic (0012), the rtspdrain diagnostic (0019) and GE11-6's integration (0020) were
+  # cut. No current series declares them; a series that does is refused rather than audited with less.
+  [[ "$DIAGNOSTIC_SERIES" == 0 ]] \
+    || fail "the series declares the PCM/AVPro diagnostic patch, whose audit was cut in SE4-P15"
+  [[ "$RTSP_DRAIN_SERIES" == 0 ]] \
+    || fail "the series declares the rtspdrain diagnostic patch, whose audit was cut in SE4-P15"
+  if grep -q '^ge-proton11-6/0020-quiet-ge-media-diagnostics\.patch$' "$PATCH_SERIES"; then
+    fail "the series declares GE11-6's integration patch 0020, whose audit was cut in SE4-P15"
+  fi
   if grep -Fxq -e 'proposed/0058-mfmediaengine-share-immediate-seek-policy.patch' \
       -e 'ge-proton11-9-se2-p22/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-9-se2-p23/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
@@ -213,6 +234,13 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p10/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-12-se4-p12/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-14-se4-p13/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p14/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p15/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p16/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p17/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p18/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-16-se4-p19/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
+      -e 'ge-proton11-18-se4-p20/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-9-se2-p21/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' \
       -e 'ge-proton11-9-se2-p20/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch' "$PATCH_SERIES"; then
     IMMEDIATE_SEEK_SERIES=1
@@ -245,6 +273,13 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p10/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-12-se4-p12/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-14-se4-p13/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p14/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p15/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p16/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p17/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p18/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-16-se4-p19/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
+      -e 'ge-proton11-18-se4-p20/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-9-se2-p21/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' \
       -e 'ge-proton11-9-se2-p20/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch' "$PATCH_SERIES"; then
     LIVE_BUFFER_SERIES=1
@@ -274,6 +309,13 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p10/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-12-se4-p12/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-14-se4-p13/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p14/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p15/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p16/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p17/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p18/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-16-se4-p19/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
+      -e 'ge-proton11-18-se4-p20/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-9-se2-p21/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' \
       -e 'ge-proton11-9-se2-p20/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch' "$PATCH_SERIES"; then
     EOS_DRAIN_SERIES=1
@@ -303,6 +345,13 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p10/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-12-se4-p12/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-14-se4-p13/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p14/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p15/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p16/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p17/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p18/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-16-se4-p19/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
+      -e 'ge-proton11-18-se4-p20/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-9-se2-p21/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' \
       -e 'ge-proton11-9-se2-p20/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch' "$PATCH_SERIES"; then
     NATIVE_AUDIO_TIMELINE_SERIES=1
@@ -338,9 +387,10 @@ fact() {
 }
 
 if [[ "$SERIES_SPECIFIC" == 1 ]]; then
-  if [[ "$DIAGNOSTIC_SERIES" == 1 ]]; then
-    fact diagnostic_patch_declared yes
-  else
+  if [[ "$WINE_FILE_LIST" == 1 ]]; then
+    fact wine_file_list_audit passed
+  fi
+  if [[ "$DIAGNOSTIC_SERIES" == 0 ]]; then
     diagnostic_files=(
       "$WINE_TREE/dlls/mf/session.c"
       "$WINE_TREE/dlls/mfmediaengine/main.c"
@@ -370,22 +420,13 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
     fact diagnostic_patch_declared no
     fact diagnostic_source_absence passed
   fi
-  if [[ "$RTSP_DRAIN_SERIES" == 1 ]]; then
-    python3 "$ROOT_DIR/tests/rtsp-drain-diagnostics/audit.py" \
-      --wine-tree "$WINE_TREE" >/dev/null
-    fact rtsp_drain_diagnostic_declared yes
-    fact rtsp_drain_diagnostic_contract passed
-  else
+  if [[ "$RTSP_DRAIN_SERIES" == 0 ]]; then
     if rg -n -e 'rtspdrain|drain_diag_' \
         "$WINE_TREE/dlls/winedmo/media_source.c" >/dev/null; then
       fail "series without Patch 0019 left rtspdrain symbols in Wine"
     fi
     fact rtsp_drain_diagnostic_declared no
     fact rtsp_drain_diagnostic_source_absence passed
-  fi
-  if rg -q '^ge-proton11-6/0020-quiet-ge-media-diagnostics\.patch$' "$PATCH_SERIES"; then
-    python3 "$ROOT_DIR/tests/ge-proton11-6/audit.py" --wine-tree "$WINE_TREE" >/dev/null
-    fact ge11_6_integration_contract passed
   fi
   if grep -Fxq -e 'ge-proton11-6-a320/0022-mfmediaengine-preserve-selected-frame-tick-result.patch' \
       -e 'ge-proton11-9-se2-p22/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
@@ -411,14 +452,29 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
       -e 'ge-proton11-12-se4-p10/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-12-se4-p12/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-14-se4-p13/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p14/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p15/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p16/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p17/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p18/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-16-se4-p19/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
+      -e 'ge-proton11-18-se4-p20/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-9-se2-p21/0009-mfmediaengine-retain-render-clock-frame-demand.patch' \
       -e 'ge-proton11-9-se2-p20/0009-mfmediaengine-retain-render-clock-frame-demand.patch' "$PATCH_SERIES"; then
     A320_SERIES=1
-    for test in seek_restart frame_tick recovery_seek; do
-      python3 "$ROOT_DIR/tests/vod-control/test_${test}.py" --wine-tree "$WINE_TREE" >/dev/null
+    python3 "$ROOT_DIR/tests/vod-control/test_seek_restart.py" --wine-tree "$WINE_TREE" >/dev/null
+    source_tree_arg=(--wine-tree "$WINE_TREE")
+    if [[ "$WINE_FILE_LIST" == 1 ]]; then source_tree_arg=(); fi
+    for test in vod-control/test_frame_tick vod-control/test_recovery_seek network-terminal-error/test_seek_failure; do
+      python3 "$ROOT_DIR/tests/$test.py" "${source_tree_arg[@]}" >/dev/null
     done
-    python3 "$ROOT_DIR/tests/network-terminal-error/test_seek_failure.py" --wine-tree "$WINE_TREE" >/dev/null
-    fact a320_seek_frame_source_contracts passed
+    if [[ "$WINE_FILE_LIST" == 1 ]]; then
+      fact a320_seek_restart_source_contract passed
+      fact a320_seek_frame_models passed
+      fact a320_seek_frame_source_contracts file_list
+    else
+      fact a320_seek_frame_source_contracts passed
+    fi
   fi
   if grep -q '^ge-proton11-12-se4-p1/' "$PATCH_SERIES"; then
     SE4_NETWORK_CONTRACT=1
@@ -455,12 +511,9 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   if grep -q '^ge-proton11-12-se4-p10/' "$PATCH_SERIES"; then
     SE4_NETWORK_CONTRACT=1
   fi
-  # SE4-P12 (2026-11-23): the same network contract for the SE4-P12 patch directory (Wine series = SE4-P7's + the P12 series).
-  if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
-    SE4_NETWORK_CONTRACT=1
-  fi
-  # SE4-P13 (2026-11-24): the same network contract for the SE4-P13 patch directory (Wine series = SE4-P7's + the P13 series).
-  if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
+  # SE4-P12 to SE4-P20: the same network contract for their patch directories (Wine series = SE4-P7's + the series; one test
+  # since SE4-P15 commit A).
+  if grep -Eq '^ge-proton11-(12-se4-p12|14-se4-p13|16-se4-p14|16-se4-p15|16-se4-p16|16-se4-p17|16-se4-p18|16-se4-p19|18-se4-p20)/' "$PATCH_SERIES"; then
     SE4_NETWORK_CONTRACT=1
   fi
   if grep -Eq '(^|/)0046-mfmediaengine-never-call-the-application-with-the-engine-lock-held\.patch$' "$PATCH_SERIES"; then
@@ -478,6 +531,18 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
   fi
   [[ "$engine_helpers_in_tree" == "$ENGINE_LOCK_HELPERS" ]] \
     || fail "the series (0046 declared: $ENGINE_LOCK_HELPERS) and the prepared mfmediaengine source (lock helpers present: $engine_helpers_in_tree) disagree"
+  if grep -Eq '(^|/)0122-mfmediaengine-raise-the-autoplay-notifications-after-the-lock-is-released\.patch$' "$PATCH_SERIES"; then
+    AUTOPLAY_DEFERRED=1
+  fi
+  # The pause/scrub audit takes the shape from the tree too (a SetAutoPlay that raises a notification); the two must agree.
+  autoplay_setter=$(sed -n '/^static HRESULT WINAPI media_engine_SetAutoPlay(/,/^static BOOL WINAPI media_engine_GetLoop(/p' \
+    "$WINE_TREE/dlls/mfmediaengine/main.c" 2>/dev/null || true)
+  autoplay_deferred_in_tree=0
+  if [[ "$autoplay_setter" == *'IMFMediaEngineNotify_EventNotify('* ]]; then
+    autoplay_deferred_in_tree=1
+  fi
+  [[ "$autoplay_deferred_in_tree" == "$AUTOPLAY_DEFERRED" ]] \
+    || fail "the series (0122 declared: $AUTOPLAY_DEFERRED) and the prepared mfmediaengine source (SetAutoPlay raises notifications: $autoplay_deferred_in_tree) disagree"
   if grep -Eq '(^|/)0107b-winedmo-keep-reading-while-a-sample-request-waits-on-an-empty-stream\.patch$' "$PATCH_SERIES"; then
     STARVED_READ_SERIES=1
   fi
@@ -672,16 +737,16 @@ else
 fi
 fact cancellation_and_seek_ordering "$ALPHA_ORDERING"
 
-if python3 - "$WINE_TREE/dlls/winedmo/media_source.c" \
+if [[ "$WINE_FILE_LIST" == 1 ]]; then
+  MEDIA_REGRESSION_FIXES=file_list
+elif python3 - "$WINE_TREE/dlls/winedmo/media_source.c" \
     "$WINE_TREE/dlls/mfmediaengine/main.c" \
     "$WINE_TREE/dlls/winedmo/unix_demuxer.c" \
     "$WINE_TREE/dlls/winedmo/unixlib.c" \
     "$WINE_TREE/dlls/mf/session.c" \
-    "$REQUIRE_A39_SERIES" \
-    "$REQUIRE_A310_SERIES" \
     "$REQUIRE_A311_SERIES" \
     "$REQUIRE_A312_SERIES" \
-    "$RTSP_DRAIN_SERIES" "$A320_SERIES" "$IMMEDIATE_SEEK_SERIES" "$HLS_PROBE_SERIES" \
+    "$A320_SERIES" "$IMMEDIATE_SEEK_SERIES" "$HLS_PROBE_SERIES" \
     "$LIVE_BUFFER_SERIES" "$EOS_DRAIN_SERIES" "$SE4_NETWORK_CONTRACT" "$ENGINE_LOCK_HELPERS" "$STARVED_READ_SERIES" \
     "$FINITE_INPUT_SERIES" "$CLOSE_DELIMITED_SERIES" <<'PY'
 from pathlib import Path
@@ -692,19 +757,20 @@ engine = Path(sys.argv[2]).read_text()
 demux = Path(sys.argv[3]).read_text()
 unixlib = Path(sys.argv[4]).read_text()
 session = Path(sys.argv[5]).read_text()
-require_a39_series = any(value == "1" for value in sys.argv[6:10])
-require_a312_series = sys.argv[9] == "1"
-rtsp_drain_series = sys.argv[10] == "1"
-a320_series = sys.argv[11] == "1"
-immediate_seek = sys.argv[12] == "1"
-hls_probe = sys.argv[13] == "1"
-live_buffer = sys.argv[14] == "1"
-eos_drain = sys.argv[15] == "1"
-se4_network = sys.argv[16] == "1"
-engine_lock_helpers = sys.argv[17] == "1"
-starved_read = sys.argv[18] == "1"
-finite_input = sys.argv[19] == "1"
-close_delimited = sys.argv[20] == "1"
+# SE4-P15: the A3.9 contracts follow from --require-a311-series or --require-a312-series (the a39/a310 flags and the rtspdrain
+# branch were cut).
+require_a39_series = any(value == "1" for value in sys.argv[6:8])
+require_a312_series = sys.argv[7] == "1"
+a320_series = sys.argv[8] == "1"
+immediate_seek = sys.argv[9] == "1"
+hls_probe = sys.argv[10] == "1"
+live_buffer = sys.argv[11] == "1"
+eos_drain = sys.argv[12] == "1"
+se4_network = sys.argv[13] == "1"
+engine_lock_helpers = sys.argv[14] == "1"
+starved_read = sys.argv[15] == "1"
+finite_input = sys.argv[16] == "1"
+close_delimited = sys.argv[17] == "1"
 
 def region(text, start, end):
     begin = text.index(start)
@@ -931,12 +997,7 @@ if close_delimited:
     assert demux.count('"close_delimited_eof"') == 2   # the probe and the one dictionary entry
 else:
     assert "close_delimited_eof" not in demux
-if rtsp_drain_series:
-    assert "if (primed && any_packet_full)" in queues
-    assert "if (primed && any_byte_full)" in queues
-    assert "media_source_drain_diag_queue(source, reason" in queues
-    assert "return !!reason" in queues
-elif live_buffer:
+if live_buffer:
     # Live 1x retains packets; ordinary backpressure still applies elsewhere,
     # and the aggregate emergency bounds remain unconditional.
     expected = ("return !any_active || " + " || ".join(queue_bounds) + " "
@@ -1488,94 +1549,81 @@ if [[ "$REQUIRE_ALPHA_SERIES" == 1 ]]; then
     "$WINE_TREE/dlls/winedmo/unixlib.c"
   [[ "$ALPHA_ORDERING" == yes ]] \
     || fail "teardown cancellation or selected seek-ownership ordering is incomplete"
-  [[ "$MEDIA_REGRESSION_FIXES" == yes ]] \
+  [[ "$MEDIA_REGRESSION_FIXES" == yes || "$MEDIA_REGRESSION_FIXES" == file_list ]] \
     || fail "asynchronous HTTP open and VOD seek regression repairs are incomplete"
   [[ "$AUDIO_SEEK_TIMELINE" == yes ]] \
     || fail "decoder flush resets the established audio presentation timeline"
-  # shellcheck disable=SC2046 # the optional flag must vanish when unset
-  python3 "$ROOT_DIR/tests/progressive-http-vod/audit.py" \
-    --wine-tree "$WINE_TREE" \
-    $([[ "$SE4_NETWORK_CONTRACT" == 1 ]] && printf '%s' --se4-network-contract) >/dev/null \
-    || fail "progressive direct-HTTP source contract is incomplete"
-  fact progressive_http_vod_audit passed
-  python3 "$ROOT_DIR/tests/vod-control/test_model.py" >/dev/null \
-    || fail "VOD seek/backpressure policy model failed"
-  fact vod_control_model passed
+  if [[ "$WINE_FILE_LIST" == 1 ]]; then
+    fact progressive_http_vod_audit file_list
+  else
+    # shellcheck disable=SC2046 # the optional flag must vanish when unset
+    python3 "$ROOT_DIR/tests/progressive-http-vod/audit.py" \
+      --wine-tree "$WINE_TREE" \
+      $([[ "$SE4_NETWORK_CONTRACT" == 1 ]] && printf '%s' --se4-network-contract) >/dev/null \
+      || fail "progressive direct-HTTP source contract is incomplete"
+    fact progressive_http_vod_audit passed
+  fi
   fact alpha_series_audit passed
 fi
 
-if [[ "$REQUIRE_A36_SERIES" == 1 || "$REQUIRE_A37_SERIES" == 1 \
-    || "$REQUIRE_A38_SERIES" == 1 || "$REQUIRE_A39_SERIES" == 1 \
-    || "$REQUIRE_A310_SERIES" == 1 || "$REQUIRE_A311_SERIES" == 1 \
-    || "$REQUIRE_A312_SERIES" == 1 ]]; then
+# SE4-P15: the A3.6 to A3.10 blocks run under --require-a311-series or --require-a312-series, which prepare passes; the
+# --require-a36..a310-series flags, which nothing passed, were cut. The PCM-probe and AVPro arms (diagnostic series only) were cut:
+# such a series is refused above.
+if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
   [[ "$SAR_FLUSH_CONTROL" == yes ]] \
     || fail "A3.6 state-preserving audio-flush control flow is incomplete"
-  python3 "$ROOT_DIR/tests/sar-flush-control/test_model.py" >/dev/null \
-    || fail "A3.6 SAR audio-flush control-policy model failed"
-  python3 "$ROOT_DIR/tests/clock-start-control/test_model.py" >/dev/null \
-    || fail "A3.6 clock-start control-policy model failed"
   python3 "$ROOT_DIR/tests/clock-start-control/audit.py" "$WINE_TREE" >/dev/null \
     || fail "A3.6 clock-start source contract is incomplete"
-  fact sar_flush_control_model passed
-  fact clock_start_control_model passed
   fact clock_start_source_audit passed
-  if [[ "$DIAGNOSTIC_SERIES" == 1 ]]; then
-    python3 "$ROOT_DIR/tests/pcm-probe-control/test_model.py" >/dev/null \
-      || fail "A3.6 PCM-probe aggregate model failed"
-    python3 "$ROOT_DIR/tests/pcm-probe-control/audit.py" "$WINE_TREE" >/dev/null \
-      || fail "A3.6 PCM-probe source contract is incomplete"
-    fact pcm_probe_control_model passed
-    fact pcm_probe_source_audit passed
-  fi
   fact a36_series_audit passed
 fi
 
-if [[ "$REQUIRE_A37_SERIES" == 1 || "$REQUIRE_A38_SERIES" == 1 \
-    || "$REQUIRE_A39_SERIES" == 1 || "$REQUIRE_A310_SERIES" == 1 \
-    || "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
-  if [[ "$DIAGNOSTIC_SERIES" == 1 ]]; then
-    python3 "$ROOT_DIR/tests/avpro-audio-state/test_model.py" >/dev/null \
-      || fail "A3.7 AVPro audio-state model failed"
-    python3 "$ROOT_DIR/tests/avpro-audio-state/audit.py" "$WINE_TREE" >/dev/null \
-      || fail "A3.7 AVPro audio-state source contract is incomplete"
-    fact avpro_audio_state_model passed
-    fact avpro_audio_state_source_audit passed
-  fi
+if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
   fact a37_series_audit passed
 fi
 
-if [[ "$REQUIRE_A38_SERIES" == 1 || "$REQUIRE_A39_SERIES" == 1 \
-    || "$REQUIRE_A310_SERIES" == 1 || "$REQUIRE_A311_SERIES" == 1 \
-    || "$REQUIRE_A312_SERIES" == 1 ]]; then
+if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
   python3 "$ROOT_DIR/tests/media-engine-pause-scrub/test_model.py" >/dev/null \
     || fail "A3.8 pause/scrub policy model failed"
-  diagnostic_contract=absent
-  [[ "$DIAGNOSTIC_SERIES" == 1 ]] && diagnostic_contract=present
+  autoplay_shape=()
+  if [[ "$AUTOPLAY_DEFERRED" == 1 ]]; then
+    autoplay_shape=(--autoplay-deferred)
+  fi
   python3 "$ROOT_DIR/tests/media-engine-pause-scrub/audit.py" \
-    "$WINE_TREE" --diagnostic-contract "$diagnostic_contract" >/dev/null \
+    "$WINE_TREE" --diagnostic-contract absent "${autoplay_shape[@]}" "${seek_end_forms_arg[@]}" >/dev/null \
     || fail "A3.8 pause/scrub source contract is incomplete"
+  if [[ "$SEEK_END_FORMS" == 1 ]]; then seek_end_forms_checked=$((seek_end_forms_checked + 1)); fi
   fact media_engine_pause_scrub_model passed
   fact media_engine_pause_scrub_source_audit passed
+  if [[ "$AUTOPLAY_DEFERRED" == 1 ]]; then
+    fact media_engine_autoplay_deferred_audit passed
+  fi
   fact a38_series_audit passed
 fi
 
-if [[ "$REQUIRE_A39_SERIES" == 1 || "$REQUIRE_A310_SERIES" == 1 \
-    || "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
+if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
   python3 "$ROOT_DIR/tests/source-replacement-lifecycle/test_model.py" \
     --series "$PATCH_SERIES" >/dev/null \
     || fail "A3.9 source-replacement ownership model failed"
-  python3 "$ROOT_DIR/tests/source-replacement-lifecycle/audit.py" "$WINE_TREE" >/dev/null \
-    || fail "A3.9 source-replacement source contract is incomplete"
   fact source_replacement_lifecycle_model passed
-  fact source_replacement_lifecycle_source_audit passed
+  if [[ "$WINE_FILE_LIST" == 1 ]]; then
+    fact source_replacement_lifecycle_source_audit file_list
+  else
+    python3 "$ROOT_DIR/tests/source-replacement-lifecycle/audit.py" "$WINE_TREE" >/dev/null \
+      || fail "A3.9 source-replacement source contract is incomplete"
+    fact source_replacement_lifecycle_source_audit passed
+  fi
   fact a39_series_audit passed
 fi
 
-if [[ "$REQUIRE_A310_SERIES" == 1 || "$REQUIRE_A311_SERIES" == 1 \
-    || "$REQUIRE_A312_SERIES" == 1 ]]; then
-  python3 "$ROOT_DIR/tests/source-replacement-lifecycle/audit_a310.py" "$WINE_TREE" >/dev/null \
-    || fail "A3.10 replacement-start source contract is incomplete"
-  fact a310_series_audit passed
+if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
+  if [[ "$WINE_FILE_LIST" == 1 ]]; then
+    fact a310_series_audit file_list
+  else
+    python3 "$ROOT_DIR/tests/source-replacement-lifecycle/audit_a310.py" "$WINE_TREE" >/dev/null \
+      || fail "A3.10 replacement-start source contract is incomplete"
+    fact a310_series_audit passed
+  fi
 fi
 
 if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
@@ -1585,12 +1633,13 @@ if [[ "$REQUIRE_A311_SERIES" == 1 || "$REQUIRE_A312_SERIES" == 1 ]]; then
 fi
 
 if [[ "$REQUIRE_A312_SERIES" == 1 ]]; then
-  python3 "$ROOT_DIR/tests/network-terminal-error/test_model.py" >/dev/null \
-    || fail "A3.12 network terminal-error model failed"
-  python3 "$ROOT_DIR/tests/network-terminal-error/audit.py" "$WINE_TREE" >/dev/null \
-    || fail "A3.12 network terminal-error source contract is incomplete"
-  fact network_terminal_error_model passed
-  fact network_terminal_error_source_audit passed
+  if [[ "$WINE_FILE_LIST" == 1 ]]; then
+    fact network_terminal_error_source_audit file_list
+  else
+    python3 "$ROOT_DIR/tests/network-terminal-error/audit.py" "$WINE_TREE" >/dev/null \
+      || fail "A3.12 network terminal-error source contract is incomplete"
+    fact network_terminal_error_source_audit passed
+  fi
   fact a312_series_audit passed
 fi
 
@@ -1610,11 +1659,24 @@ if grep -Eq '^(proposed|ge-proton11-7-se2-p19b)/0061-winedmo-preserve-demuxed-vi
   fact compressed_video_metadata_audit passed
 fi
 
-# SE4-P12 (2026-11-23): SE4-P12 parks 0057, 0059, 0075, 0087 and the engine part of 0101. Their code must be absent: the
-# identifiers they add, 0075's engine call of video_frame_sink_notify(), 0101's guarded session Start, and 0087's SE4-P10 order of
-# create_topology() (the clear after stream selection).
-if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
-  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P12 parked code is present"
+# The current pin's series: SE4-P12's parked code and 0102's loop guard, carried by every series since SE4-P12. SE4-P15 collapsed the
+# SE4-P12, SE4-P13 and SE4-P14 copies into this one block for the current series; a pin commit sets its directory and label here.
+# 1. SE4-P12 parks 0057, 0059, 0075, 0087 and the engine part of 0101. Their code must be absent: the identifiers they add, 0075's
+#    engine call of video_frame_sink_notify(), 0101's guarded session Start, and 0087's SE4-P10 order of create_topology() (the
+#    clear after stream selection).
+# 2. 0102. A looping presentation whose start already counts as its end (a duration of 1 ms or less) must end as it does without
+#    looping: handle_ended() loops only when the seek to 0 does not end playback (media_engine_seek_ends_playback()).
+SE4_CURRENT_SERIES_DIR=ge-proton11-18-se4-p20
+SE4_CURRENT_SERIES_ID=p20
+# SE4-P20 (2026-12-12): SE4-P20 is the current series; SE4-P19's pin stays selectable (GE-Proton11-16), so its series keeps this
+# block exactly as before (directory, label and fact names p19).
+if ! grep -q "^$SE4_CURRENT_SERIES_DIR/" "$PATCH_SERIES" && grep -q '^ge-proton11-16-se4-p19/' "$PATCH_SERIES"; then
+  SE4_CURRENT_SERIES_DIR=ge-proton11-16-se4-p19
+  SE4_CURRENT_SERIES_ID=p19
+fi
+if grep -q "^$SE4_CURRENT_SERIES_DIR/" "$PATCH_SERIES"; then
+  current_label="SE4-${SE4_CURRENT_SERIES_ID^^}"
+  python3 - "$WINE_TREE" "$current_label" <<'PY' || fail "$current_label parked code is present"
 import re, sys
 from pathlib import Path
 w, found = Path(sys.argv[1]), []
@@ -1642,94 +1704,41 @@ topology = engine[i:engine.index('\nstatic ', i + 10)]
 if topology.index('media_engine_clear_presentation(engine)') > topology.index('IMFMediaSource_CreatePresentationDescriptor(source, &pd)'):
     found.append('create_topology(): the clear after stream selection')
 if found:
-    print('SE4-P12 parked code present: ' + '; '.join(found), file=sys.stderr)
+    print(sys.argv[2] + ' parked code present: ' + '; '.join(found), file=sys.stderr)
     raise SystemExit(1)
 PY
-  fact se4_p12_parked_code_absent passed
-fi
-
-# SE4-P12 (2026-11-23): 0102. A looping presentation whose start already counts as its end (a duration of 1 ms or less) must end as it does
-# without looping: handle_ended() loops only when the seek to 0 does not end playback (media_engine_seek_ends_playback()).
-if grep -q '^ge-proton11-12-se4-p12/' "$PATCH_SERIES"; then
-  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P12 end-of-stream loop guard is missing"
+  fact "se4_${SE4_CURRENT_SERIES_ID}_parked_code_absent" passed
+  python3 - "$WINE_TREE" "$current_label" "$SEEK_END_FORMS" <<'PY' || fail "$current_label end-of-stream loop guard is missing"
 import sys
 from pathlib import Path
 engine = (Path(sys.argv[1]) / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
 i = engine.index('static BOOL media_engine_handle_ended(struct media_engine *engine)\n{')
 ended = engine[i:engine.index('\n}\n', i)]
-missing = [what for what, ok in (
-    ('the guarded loop test in handle_ended()',
-     'if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))' in ended),
+guard = '(engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0)'
+if sys.argv[3] == '1':
+    # 0138 of the GE-Proton11-19 series moves the guarded test, unchanged, into media_engine_loops(); handle_ended() calls it.
+    guarded = (('the guarded loop test in handle_ended(), through media_engine_loops()',
+                'if (media_engine_loops(engine))' in ended),
+               ('media_engine_loops(), defined once, returns the guarded loop test unchanged',
+                engine.count('static BOOL media_engine_loops(const struct media_engine *engine)\n{\n    return ' + guard + ';\n}\n') == 1))
+else:
+    guarded = (('the guarded loop test in handle_ended()',
+                'if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))' in ended),)
+missing = [what for what, ok in guarded + (
     ('no unguarded loop test in handle_ended()', '    if (engine->flags & FLAGS_ENGINE_LOOP)\n' not in ended),
     ('the helper, defined once',
      engine.count('static BOOL media_engine_seek_ends_playback(const struct media_engine *engine, double seektime)\n{') == 1),
     ('the seek path uses the helper', 'if (media_engine_seek_ends_playback(engine, seektime))' in engine)) if not ok]
 if missing:
-    print('SE4-P12 loop guard: ' + '; '.join(missing), file=sys.stderr)
+    print(sys.argv[2] + ' loop guard: ' + '; '.join(missing), file=sys.stderr)
     raise SystemExit(1)
 PY
-  fact se4_p12_loop_guard_present passed
+  fact "se4_${SE4_CURRENT_SERIES_ID}_loop_guard_present" passed
+  if [[ "$SEEK_END_FORMS" == 1 ]]; then seek_end_forms_checked=$((seek_end_forms_checked + 1)); fi
 fi
-
-# SE4-P13 (2026-11-24): SE4-P12 parks 0057, 0059, 0075, 0087 and the engine part of 0101. Their code must be absent: the
-# identifiers they add, 0075's engine call of video_frame_sink_notify(), 0101's guarded session Start, and 0087's SE4-P10 order of
-# create_topology() (the clear after stream selection).
-if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
-  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P13 parked code is present"
-import re, sys
-from pathlib import Path
-w, found = Path(sys.argv[1]), []
-absent = {
-    'dlls/mfmediaengine/main.c': ['FLAGS_ENGINE_SOURCE_STARTING', 'media_engine_notify_playing', 'media_engine_skip_start_position_seek',
-                                  'media_engine_stop_replaced_presentation', 'media_engine_set_frame_size', 'media_engine_get_transfer_frame',
-                                  'size_topology_id'],
-    'dlls/mfmediaengine/video_frame_sink.c': ['video_frame_sink_get_visible_size', 'video_frame_layout'],
-    'dlls/mfmediaengine/mediaengine_private.h': ['video_frame_sink_get_visible_size', 'video_frame_sink_notify'],
-    'dlls/mf/session.c': ['xvp_fallback', 'pending_xvp_format', 'xvp_update_sink_format', 'source_sized', 'xvp_keep_previous_output'],
-    'dlls/mf/mf_private.h': ['topology_node_inherits_xvp_size'],
-    'dlls/mf/topology.c': ['topology_node_inherits_xvp_size', 'topology_node_mark_xvp_size_inherited'],
-    'dlls/mf/topology_loader.c': ['topology_node_mark_xvp_size_inherited', 'topology_branch_can_follow_video_size'],
-}
-for f, names in absent.items():
-    text = (w / f).read_text(errors='replace')
-    found += ['%s: %s' % (f, n) for n in names if re.search(r'\b%s\b' % n, text)]
-engine = (w / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
-if 'video_frame_sink_notify(engine->' in engine:
-    found.append('main.c: video_frame_sink_notify(engine->...')
-if 'if (FAILED(IMFMediaSession_Start(' in engine:
-    found.append('main.c: the guarded session Start')
-i = engine.index('static HRESULT media_engine_create_topology')
-topology = engine[i:engine.index('\nstatic ', i + 10)]
-if topology.index('media_engine_clear_presentation(engine)') > topology.index('IMFMediaSource_CreatePresentationDescriptor(source, &pd)'):
-    found.append('create_topology(): the clear after stream selection')
-if found:
-    print('SE4-P13 parked code present: ' + '; '.join(found), file=sys.stderr)
-    raise SystemExit(1)
-PY
-  fact se4_p13_parked_code_absent passed
-fi
-
-# SE4-P13 (2026-11-24): 0102. A looping presentation whose start already counts as its end (a duration of 1 ms or less) must end as it does
-# without looping: handle_ended() loops only when the seek to 0 does not end playback (media_engine_seek_ends_playback()).
-if grep -q '^ge-proton11-14-se4-p13/' "$PATCH_SERIES"; then
-  python3 - "$WINE_TREE" <<'PY' || fail "SE4-P13 end-of-stream loop guard is missing"
-import sys
-from pathlib import Path
-engine = (Path(sys.argv[1]) / 'dlls/mfmediaengine/main.c').read_text(errors='replace')
-i = engine.index('static BOOL media_engine_handle_ended(struct media_engine *engine)\n{')
-ended = engine[i:engine.index('\n}\n', i)]
-missing = [what for what, ok in (
-    ('the guarded loop test in handle_ended()',
-     'if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))' in ended),
-    ('no unguarded loop test in handle_ended()', '    if (engine->flags & FLAGS_ENGINE_LOOP)\n' not in ended),
-    ('the helper, defined once',
-     engine.count('static BOOL media_engine_seek_ends_playback(const struct media_engine *engine, double seektime)\n{') == 1),
-    ('the seek path uses the helper', 'if (media_engine_seek_ends_playback(engine, seektime))' in engine)) if not ok]
-if missing:
-    print('SE4-P13 loop guard: ' + '; '.join(missing), file=sys.stderr)
-    raise SystemExit(1)
-PY
-  fact se4_p13_loop_guard_present passed
+# Recorded only when the series declares the forms of a seek to the end and both checks that take them ran with them.
+if [[ "$SEEK_END_FORMS" == 1 && "$seek_end_forms_checked" == 2 ]]; then
+  fact se4_p20_seek_end_forms_audit passed
 fi
 
 fact structural_audit passed

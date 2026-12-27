@@ -1,0 +1,326 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: hold asynchronous reads until the seek boundary
+
+An asynchronous IMFSourceReader::SetCurrentPosition() flushes the
+streams, marks the already bound streams seek-pending and queues a seek
+command. A ReadSample() made right after it queues a read command
+behind the seek on the reader's serial queue.
+The seek command only asks the media source to start, and the read
+command then sends its sample request at once, before the source may
+have seeked:
+
+- At the end of the stream, winedmo answers the request with
+  MF_E_END_OF_STREAM. The reader ends the stream, and OnReadSample()
+  reports MF_SOURCE_READERF_ENDOFSTREAM right after a seek to the start.
+- Mid-file, the source can answer with a sample from the old position.
+  The reader drops it as a pre-seek sample, and nothing sends the
+  request again, so the read never completes.
+- An MEEndOfStream queued before the seek ends the new position in the
+  same way.
+
+An application that loops from its OnReadSample() callback, calling
+SetCurrentPosition() and then ReadSample(), hangs on the next loop after
+such an end of stream. ReadSample() waits for the first seek to
+complete, on the reader's serial queue, and the source events that
+complete it are queued there behind the callback.
+
+While an asynchronous seek is queued or started, a sample request for a
+bound stream that has not reached its MEStreamSeeked or MEStreamStarted
+is now held: it stays counted and marked as requested, and the source
+gets nothing. It is sent at that stream event, when MESourceSeeked,
+MESourceStarted or MESourceStopped ends the seek (which also covers a
+stream the source no longer runs), or when the seek's Start() fails. A
+held request for a stream that is deselected by then is dropped. An
+executed flush command cancels held requests and a terminal error
+answers them, as for any other request.
+
+An end of stream from before the stream's seek event no longer ends the
+stream: an MEEndOfStream event, or, in asynchronous mode, an
+MF_E_END_OF_STREAM from RequestSample(), which then holds the request.
+An asynchronous pre-seek sample that is dropped also leaves its request
+held for the seek event.
+
+A ReadSample() made from the application's callback on the reader's
+serial queue no longer waits for a started seek: the media source
+delivers the events that end the seek on that queue, behind the
+callback. Its request is held as above. Any other ReadSample() still
+waits while a seek is started, as before.
+
+The synchronous reader is unchanged, except that it also ignores an
+MEEndOfStream from before its stream's seek event.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -74,6 +74,7 @@
+     STREAM_FLAG_STOPPED = 0x8,          /* Received MEStreamStopped */
+     STREAM_FLAG_EOS_REPORTED = 0x10,    /* Per-stream EOS already surfaced in ANY_STREAM mode. */
+     STREAM_FLAG_SEEK_PENDING = 0x20,    /* Seek requested, drop samples until MEStreamSeeked/MEStreamStarted. */
++    STREAM_FLAG_REQUEST_HELD = 0x40,    /* Async request held for a pending seek; the media source has none. */
+ };
+ 
+ enum transform_entry_state
+@@ -210,6 +211,8 @@
+     BOOL flag_eos_for_all_streams;
+     BOOL presentation_ended;
+     DWORD next_stream_eos_index;
++    BOOL serial_queue;
++    LONG callback_thread; /* the ID of the thread calling the application's callback on the serial queue, or 0 */
+ };
+ 
+ static inline struct source_reader *impl_from_IMFSourceReaderEx(IMFSourceReaderEx *iface)
+@@ -444,6 +447,19 @@
+     return source_reader_release(reader);
+ }
+ 
++/* Mark the thread that calls the application's callback on the reader's serial queue. */
++static void source_reader_enter_callback(struct source_reader *reader)
++{
++    if (reader->serial_queue)
++        WriteRelease(&reader->callback_thread, (LONG)GetCurrentThreadId());
++}
++
++static void source_reader_leave_callback(struct source_reader *reader)
++{
++    if (reader->serial_queue)
++        WriteRelease(&reader->callback_thread, 0);
++}
++
+ static HRESULT WINAPI source_reader_callback_GetParameters(IMFAsyncCallback *iface,
+         DWORD *flags, DWORD *queue)
+ {
+@@ -694,6 +710,15 @@
+     return hr == MF_E_END_OF_STREAM;
+ }
+ 
++/* While an asynchronous seek is queued or its Start() is in flight, a stream short of its seek
++ * boundary (MEStreamSeeked/MEStreamStarted) may still be at the old position. A request made then
++ * is held: it stays counted, and SAMPLE_REQUESTED keeps other reads from counting it again. */
++static BOOL source_reader_request_held(const struct source_reader *reader, const struct media_stream *stream)
++{
++    return reader->async_callback && (stream->flags & STREAM_FLAG_SEEK_PENDING)
++            && (reader->flags & (SOURCE_READER_ASYNC_SEEK_QUEUED | SOURCE_READER_SEEKING));
++}
++
+ static HRESULT source_reader_request_sample(struct source_reader *reader, struct media_stream *stream)
+ {
+     HRESULT hr = S_OK;
+@@ -703,9 +728,18 @@
+ 
+     if (stream->stream && !(stream->flags & STREAM_FLAG_SAMPLE_REQUESTED))
+     {
+-        if (FAILED(hr = IMFMediaStream_RequestSample(stream->stream, NULL)))
++        if (source_reader_request_held(reader, stream))
++            stream->flags |= STREAM_FLAG_REQUEST_HELD | STREAM_FLAG_SAMPLE_REQUESTED;
++        else if (FAILED(hr = IMFMediaStream_RequestSample(stream->stream, NULL)))
+         {
+-            if (source_reader_request_sample_eos(hr))
++            /* Short of an asynchronous stream's seek boundary, the end is the old position's. */
++            if (source_reader_request_sample_eos(hr) && reader->async_callback
++                    && (stream->flags & STREAM_FLAG_SEEK_PENDING))
++            {
++                stream->flags |= STREAM_FLAG_REQUEST_HELD | STREAM_FLAG_SAMPLE_REQUESTED;
++                hr = S_OK;
++            }
++            else if (source_reader_request_sample_eos(hr))
+                 hr = source_reader_end_stream(reader, stream);
+             else
+             {
+@@ -724,6 +758,30 @@
+     return hr;
+ }
+ 
++/* Called under reader->cs where a seek may end: at a stream's seek boundary (only that stream),
++ * and for every stream after each source state event (MESourceStarted, MESourceSeeked,
++ * MESourceStopped, MESourcePaused) and when the seek's Start() fails, which also covers a stream
++ * that gets no boundary. A held request is sent, or held again while a seek is still pending; one
++ * for a stream deselected meanwhile is dropped, as the source drops those of a stream it stops. */
++static void source_reader_release_held_requests(struct source_reader *reader, struct media_stream *only)
++{
++    unsigned int i;
++    BOOL selected;
++
++    for (i = 0; i < reader->stream_count; ++i)
++    {
++        struct media_stream *stream = &reader->streams[i];
++
++        if ((only && stream != only) || !(stream->flags & STREAM_FLAG_REQUEST_HELD))
++            continue;
++        stream->flags &= ~(STREAM_FLAG_REQUEST_HELD | STREAM_FLAG_SAMPLE_REQUESTED);
++        if (FAILED(source_reader_get_stream_selection(reader, i, &selected)) || !selected)
++            stream->requests = 0;
++        else if (stream->requests)
++            source_reader_request_sample(reader, stream);
++    }
++}
++
+ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IMFMediaEvent *event)
+ {
+     IMFMediaStream *stream;
+@@ -772,7 +830,8 @@
+ 
+                 reader->streams[i].stream = stream;
+                 reader->streams[i].state = STREAM_STATE_READY;
+-                reader->streams[i].flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED);
++                reader->streams[i].flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED
++                        | STREAM_FLAG_REQUEST_HELD);
+                 reader->streams[i].requests = 0;
+                 reader->streams[i].responses = 0;
+                 source_reader_reset_stream_timing(&reader->streams[i]);
+@@ -834,6 +893,8 @@
+             WARN("Unhandled event %ld.\n", event_type);
+     }
+ 
++    source_reader_release_held_requests(reader, NULL);
++
+     LeaveCriticalSection(&reader->cs);
+ 
+     WakeAllConditionVariable(&reader->state_event);
+@@ -911,7 +972,11 @@
+         case MEContentProtectionMetadata:
+         case MEDeviceThermalStateChanged:
+             if (reader->async_callback)
++            {
++                source_reader_enter_callback(reader);
+                 IMFSourceReaderCallback_OnEvent(reader->async_callback, MF_SOURCE_READER_MEDIASOURCE, event);
++                source_reader_leave_callback(reader);
++            }
+             break;
+         default:
+             ;
+@@ -1553,7 +1618,7 @@
+          * requests get the error, not drained samples or EOS. A seek that failed with
+          * MEError gets no MEStreamSeeked/MEStreamStarted, so its seek flag ends here too. */
+         stream->state = STREAM_STATE_EOS;
+-        stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_SEEK_PENDING);
++        stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_SEEK_PENDING | STREAM_FLAG_REQUEST_HELD);
+         while (stream->requests)
+         {
+             if (FAILED(source_reader_queue_response(reader, stream, status, MF_SOURCE_READERF_ERROR, 0, NULL)))
+@@ -1675,6 +1740,9 @@
+             if (reader->streams[i].flags & STREAM_FLAG_SEEK_PENDING)
+             {
+                 TRACE("Dropping pre-seek sample for stream %u.\n", i);
++                /* No asynchronous read would ask again: owe its request to the boundary. */
++                if (reader->async_callback && reader->streams[i].requests)
++                    reader->streams[i].flags |= STREAM_FLAG_REQUEST_HELD | STREAM_FLAG_SAMPLE_REQUESTED;
+                 break;
+             }
+ 
+@@ -1727,6 +1795,12 @@
+             switch (event_type)
+             {
+                 case MEEndOfStream:
++                    /* Queued before the stream's seek boundary, it ends the old position. */
++                    if (stream->flags & STREAM_FLAG_SEEK_PENDING)
++                    {
++                        TRACE("Ignoring pre-seek end of stream for stream %u.\n", i);
++                        break;
++                    }
+                     /* The request which triggered MEEndOfStream is now dangling: answer it with a drained
+                      * sample, or EOS once the transforms have nothing left. Later samples are drained from
+                      * the read handlers. */
+@@ -1748,6 +1822,7 @@
+                         if (FAILED(hr = source_reader_notify_transform(reader, stream, entry, MFT_MESSAGE_NOTIFY_START_OF_STREAM)))
+                             WARN("Failed to notify transforms of stream start, hr %#lx.\n", hr);
+                     }
++                    source_reader_release_held_requests(reader, stream);
+                     break;
+                 case MEStreamStarted:
+                     stream->state = STREAM_STATE_READY;
+@@ -1763,6 +1838,7 @@
+                         if (FAILED(hr = source_reader_notify_transform(reader, stream, entry, MFT_MESSAGE_NOTIFY_START_OF_STREAM)))
+                             WARN("Failed to notify transforms of stream start, hr %#lx.\n", hr);
+                     }
++                    source_reader_release_held_requests(reader, stream);
+                     break;
+                 case MEStreamStopped:
+                     stream->flags |= STREAM_FLAG_STOPPED;
+@@ -2551,7 +2627,7 @@
+     }
+ 
+     stream->requests = 0;
+-    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED);
++    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_REQUEST_HELD);
+ }
+ 
+ static HRESULT source_reader_flush(struct source_reader *reader, unsigned int index)
+@@ -2650,8 +2726,12 @@
+             LeaveCriticalSection(&reader->cs);
+ 
+             if (report_sample)
++            {
++                source_reader_enter_callback(reader);
+                 IMFSourceReaderCallback_OnReadSample(reader->async_callback, status, stream_index, stream_flags,
+                         timestamp, sample);
++                source_reader_leave_callback(reader);
++            }
+ 
+             if (sample)
+                 IMFSample_Release(sample);
+@@ -2677,6 +2757,7 @@
+                 reader->completed_seek_serial = reader->seek_serial;
+                 reader->flags &= ~SOURCE_READER_SEEKING;
+                 source_reader_set_seek_pending(reader, FALSE);
++                source_reader_release_held_requests(reader, NULL);
+             }
+             LeaveCriticalSection(&reader->cs);
+ 
+@@ -2691,8 +2772,10 @@
+ 
+             if (response)
+             {
++                source_reader_enter_callback(reader);
+                 IMFSourceReaderCallback_OnReadSample(reader->async_callback, response->status, response->stream_index,
+                         response->stream_flags, response->timestamp, response->sample);
++                source_reader_leave_callback(reader);
+                 source_reader_release_response(response);
+             }
+ 
+@@ -2703,7 +2786,9 @@
+             reader->flags &= ~SOURCE_READER_FLUSHING;
+             LeaveCriticalSection(&reader->cs);
+ 
++            source_reader_enter_callback(reader);
+             IMFSourceReaderCallback_OnFlush(reader->async_callback, command->u.flush.stream_index);
++            source_reader_leave_callback(reader);
+             break;
+         default:
+             ;
+@@ -3819,6 +3904,13 @@
+     return index;
+ }
+ 
++/* Whether this is a call from the application's callback on the reader's serial queue. */
++static BOOL source_reader_in_serial_callback(const struct source_reader *reader)
++{
++    return reader->async_callback && reader->serial_queue
++            && (DWORD)ReadAcquire(&reader->callback_thread) == GetCurrentThreadId();
++}
++
+ static HRESULT WINAPI src_reader_ReadSample(IMFSourceReaderEx *iface, DWORD index, DWORD flags, DWORD *actual_index,
+         DWORD *stream_flags, LONGLONG *timestamp, IMFSample **sample)
+ {
+@@ -3829,7 +3921,11 @@
+ 
+     EnterCriticalSection(&reader->cs);
+ 
+-    while (reader->flags & SOURCE_READER_SEEKING)
++    /* A read from the application's callback on the serial queue does not wait for a started seek:
++     * the source delivers the events that end it on that queue, behind the callback, so the wait
++     * would never end. Its request is held as any other made during a seek. Any other read waits
++     * while a seek is started, as before. */
++    while ((reader->flags & SOURCE_READER_SEEKING) && !source_reader_in_serial_callback(reader))
+     {
+         SleepConditionVariableCS(&reader->state_event, &reader->cs, INFINITE);
+     }
+@@ -4306,6 +4402,8 @@
+         WARN("Failed to allocate source reader work queue, hr %#lx.\n", hr);
+         goto failed;
+     }
++    else
++        object->serial_queue = TRUE;
+ 
+     if (FAILED(hr = IMFMediaSource_BeginGetEvent(object->source, &object->source_events_callback,
+             (IUnknown *)object->source)))

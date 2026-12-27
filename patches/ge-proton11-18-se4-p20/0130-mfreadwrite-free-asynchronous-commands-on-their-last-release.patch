@@ -1,0 +1,39 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: free asynchronous commands on their last release
+
+source_reader_async_command_Release() increments the reference count
+instead of decrementing it, and source_reader_create_async_op() leaves
+the count at 0. Together they never free a command. An asynchronous
+reader allocates a command for each read, seek and flush it dispatches
+and for each response it signals to a pending read, so memory grows for
+as long as it plays.
+
+Start each command with one reference, owned by its creator, and
+decrement the count on release. Every creator already releases its
+reference after MFPutWorkItem(), and the commands callback releases the
+reference it takes with IMFAsyncResult_GetState(). A command is now
+freed by whichever of its creator and its work item's result releases
+it last, or at once if MFPutWorkItem() fails. A seek command's
+position is cleared when the command is freed.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -341,7 +341,7 @@
+ static ULONG WINAPI source_reader_async_command_Release(IUnknown *iface)
+ {
+     struct source_reader_async_command *command = impl_from_async_command_IUnknown(iface);
+-    ULONG refcount = InterlockedIncrement(&command->refcount);
++    ULONG refcount = InterlockedDecrement(&command->refcount);
+ 
+     if (!refcount)
+     {
+@@ -368,6 +368,7 @@
+         return E_OUTOFMEMORY;
+ 
+     command->IUnknown_iface.lpVtbl = &source_reader_async_command_vtbl;
++    command->refcount = 1;
+     command->op = op;
+ 
+     *ret = command;

@@ -114,11 +114,14 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
     "$FFMPEG_SECURITY_PATCH_ROOT" "$FFMPEG_SECURITY_PATCH_SERIES")"
   pinned_ge_ffmpeg_security_series_records \
     "$FFMPEG_SECURITY_PATCH_ROOT" "$FFMPEG_SECURITY_PATCH_SERIES" >/dev/null
+  # SE4-P20 on GE-Proton11-19: no crypto build module (PIN_FFMPEG_CRYPTO_MODULE=absent).
+  if ! pinned_ge_ffmpeg_crypto_module_absent; then
   ffmpeg_crypto_build_series_digest="$(pinned_ge_series_digest \
     "$FFMPEG_CRYPTO_BUILD_PATCH_ROOT" "$FFMPEG_CRYPTO_BUILD_PATCH_SERIES")"
   pinned_ge_ffmpeg_crypto_build_patch_record \
     "$FFMPEG_CRYPTO_BUILD_PATCH_ROOT" \
     "$FFMPEG_CRYPTO_BUILD_PATCH_SERIES" >/dev/null
+  fi
 fi
 mkdir -p "$STATE_DIR"
 GENERATED_DRIVER="$STATE_DIR/protonprep-valve-staging.generated.sh"
@@ -273,12 +276,9 @@ if protonfixes_point == "absent":
 elif text.count(protonfixes_call) != 1:
     raise SystemExit("expected exactly one GE protonfixes patch application point")
 if has_patch_overlap:
-    protonfixes_hook = (
-        '    : "${RTSP_GE_PATCH_OVERLAP_HOOK:'
-        '?RTSP_GE_PATCH_OVERLAP_HOOK is required}"\n'
-        '    bash "$RTSP_GE_PATCH_OVERLAP_HOOK"\n'
-    )
-    text = text.replace(protonfixes_call, protonfixes_hook, 1)
+    # SE4-P15: the A3.12-only GE patch-overlap hook (scripts/audit-pinned-ge-patch-overlap.sh) was removed; no current pin
+    # names an overlap manifest.
+    raise SystemExit("the GE patch-overlap hook was removed in SE4-P15; a pin with an overlap manifest cannot be prepared")
 
 video_call = '    apply_all_in_dir "../patches/ge-video-rework/"\n'
 if text.count(video_call) != 1:
@@ -309,8 +309,6 @@ export RTSP_GE_DIFF_CHECK_BASELINE="$GE_DIFF_CHECK_BASELINE"
 export RTSP_GE_DIFF_CHECK_STATUS="$GE_DIFF_CHECK_STATUS"
 export RTSP_GE_SOURCE_ROOT="$SOURCE_DIR"
 export RTSP_GE_MEDIA_CLEANUP_AUDIT="$GE_MEDIA_CLEANUP_AUDIT"
-export RTSP_GE_PATCH_OVERLAP_HOOK="$ROOT_DIR/scripts/audit-pinned-ge-patch-overlap.sh"
-export RTSP_GE_PATCH_OVERLAP_AUDIT="$GE_PATCH_OVERLAP_AUDIT"
 export PINNED_GE_CONFIG="$PINNED_GE_CONFIG_PATH"
 
 set +e
@@ -352,6 +350,14 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
       && ! -L "$FFMPEG_SECURITY_PATCH_AUDIT" ]] \
     || pinned_ge_fail "strict FFmpeg security patch audit was not produced"
 
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    # SE4-P20 on GE-Proton11-19: GE's own Makefile.in enables the crypto protocol; no crypto build module, no audit.
+    [[ ! -e "$FFMPEG_CRYPTO_BUILD_AUDIT" && ! -L "$FFMPEG_CRYPTO_BUILD_AUDIT" ]] \
+      || pinned_ge_fail "refusing a stale FFmpeg crypto-build audit: $FFMPEG_CRYPTO_BUILD_AUDIT"
+    [[ "$(pinned_ge_git -C "$SOURCE_DIR" hash-object --no-filters -- Makefile.in)" == "$PIN_MAKEFILE_IN_BLOB" ]] \
+      || pinned_ge_fail "Makefile.in before the FFmpeg build modules is not GE's pinned blob"
+    pinned_ge_require_ge_ffmpeg_protocols "$SOURCE_DIR/Makefile.in"
+  else
   crypto_record="$(pinned_ge_ffmpeg_crypto_build_patch_record \
     "$FFMPEG_CRYPTO_BUILD_PATCH_ROOT" \
     "$FFMPEG_CRYPTO_BUILD_PATCH_SERIES")"
@@ -386,6 +392,7 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
     printf 'application\tpassed\n'
   } >"$FFMPEG_CRYPTO_BUILD_AUDIT"
   chmod 0644 "$FFMPEG_CRYPTO_BUILD_AUDIT"
+  fi
   # Keep the crypto patch and its intermediate postimage immutable. The optional
   # decoder module has a separately pinned patch and whole-file final postimage.
   if [[ -n "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}" ]]; then
@@ -410,19 +417,14 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
     aac_parser_patch="$(pinned_ge_aac_parser_build_patch)"
     pinned_ge_git -C "$SOURCE_DIR" apply --check --whitespace=error-all -- "$aac_parser_patch"
     pinned_ge_git -C "$SOURCE_DIR" apply --whitespace=error-all -- "$aac_parser_patch"
-    # Its own postimage: the dual-DXVK module, when pinned, is applied after it.
+    # Its own postimage: the last module of the chain since SE4-P16 commit C repealed the dual-DXVK module.
     [[ "$(pinned_ge_git -C "$SOURCE_DIR" hash-object --no-filters -- Makefile.in)" \
         == "$PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB" ]] \
       || pinned_ge_fail "AAC-parser-enabled Makefile differs from its pin"
   fi
-  if [[ -n "${PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256:-}" ]]; then
-    # Last module in the Makefile.in chain: ships the legacy DXVK beside the primary one.
-    dxvk_legacy_patch="$(pinned_ge_dxvk_legacy_makefile_patch)"
-    pinned_ge_git -C "$SOURCE_DIR" apply --check --whitespace=error-all -- "$dxvk_legacy_patch"
-    pinned_ge_git -C "$SOURCE_DIR" apply --whitespace=error-all -- "$dxvk_legacy_patch"
-    [[ "$(pinned_ge_git -C "$SOURCE_DIR" hash-object --no-filters -- Makefile.in)" \
-        == "$(pinned_ge_final_makefile_blob)" ]] \
-      || pinned_ge_fail "dxvk-legacy-enabled Makefile differs from its pin"
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    # SE4-P20 on GE-Proton11-19: the module chain adds no FFmpeg protocol.
+    pinned_ge_require_ge_ffmpeg_protocols "$SOURCE_DIR/Makefile.in"
   fi
 fi
 
@@ -556,6 +558,8 @@ case "$winegstreamer_reference_status" in
     pinned_ge_fail "could not audit final WineGStreamer references"
     ;;
 esac
+# The Wine tree's one source audit. Its output (source_audit_sha256) and the Wine tree's state digest (wine_repo_state_sha256,
+# recorded below) bind it: build and verify check those recorded values instead of auditing again.
 "$ROOT_DIR/scripts/audit-patched-wine.sh" --require-alpha-series --require-a311-series \
   --require-a312-series \
   --series "$PATCH_SERIES" \
@@ -569,8 +573,8 @@ else
 fi
 
 if [[ -n "$PROTON_LAUNCHER_PATCHES" ]]; then
-  # Policies scoped-xrizer and dxvk-legacy each carry one launcher patch; dxvk-legacy-verified
-  # carries two, applied in order (0002, then 0003).
+  # Policy scoped-xrizer carries one launcher patch; upstream carries none (the dual-DXVK policies
+  # and their 0002/0003 chain were repealed in SE4-P16 commit C).
   pinned_ge_apply_launcher_patches "$SOURCE_DIR"
 else
   pinned_ge_require_upstream_launcher "$SOURCE_DIR" "$SOURCE_DIR/proton"
@@ -611,17 +615,6 @@ rg -Fq 'ninja -j"$$(NINJA_JOBS)" -C "$$($(2)_$(3)_OBJ)" install' \
 
 pinned_ge_nvidia_build_rules "$SOURCE_DIR" normalize
 
-# Dual DXVK: export the pinned legacy tree (verified against the stores' commit and
-# tree ids and against PIN_DXVK_LEGACY_TREE_SHA256) before the root state digest, so
-# the .git/info/exclude entry is in place when the root checkout is inventoried.
-dxvk_legacy_source_digest=""
-if pinned_ge_dxvk_legacy_enabled; then
-  [[ ! -e "$SOURCE_DIR/dxvk-legacy" && ! -L "$SOURCE_DIR/dxvk-legacy" ]] \
-    || pinned_ge_fail "legacy DXVK export target already exists: dxvk-legacy"
-  bash "$ROOT_DIR/scripts/export-dxvk-legacy-source.sh" \
-    --source "$SOURCE_DIR" --config "$PINNED_GE_CONFIG_PATH" >/dev/null
-  dxvk_legacy_source_digest="$(pinned_ge_dxvk_legacy_source_digest "$SOURCE_DIR/dxvk-legacy")"
-fi
 root_state_digest="$(pinned_ge_repo_state_digest "$SOURCE_DIR" "$CONTRIB_MANIFEST")"
 wine_mono_source_digest=""
 if pinned_ge_has_mono_source "$SOURCE_DIR"; then
@@ -646,8 +639,10 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
   ffmpeg_security_patch_audit_sha256="$(pinned_ge_sha256 \
     "$FFMPEG_SECURITY_PATCH_AUDIT")"
   ffmpeg_source_audit_sha256="$(pinned_ge_sha256 "$FFMPEG_SOURCE_AUDIT")"
+  if ! pinned_ge_ffmpeg_crypto_module_absent; then
   ffmpeg_crypto_build_audit_sha256="$(pinned_ge_sha256 \
     "$FFMPEG_CRYPTO_BUILD_AUDIT")"
+  fi
 fi
 ge_diff_check_baseline_sha256="$(pinned_ge_sha256 "$GE_DIFF_CHECK_BASELINE")"
 ge_media_cleanup_audit_sha256="$(pinned_ge_sha256 "$GE_MEDIA_CLEANUP_AUDIT")"
@@ -690,7 +685,6 @@ source_realpath="$(cd "$SOURCE_DIR" && pwd -P)"
   printf 'proton_launcher_patch\t%s\n' \
     "$(pinned_ge_launcher_patch_record)"
   printf 'proton_launcher_patch_sha256\t%s\n' "$proton_launcher_patch_sha256"
-  pinned_ge_dxvk_legacy_records "$dxvk_legacy_source_digest"
   printf 'patch_audit_sha256\t%s\n' "$patch_audit_sha256"
   printf 'source_audit_sha256\t%s\n' "$source_audit_sha256"
   if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
@@ -708,6 +702,12 @@ source_realpath="$(cd "$SOURCE_DIR" && pwd -P)"
     printf 'ffmpeg_security_tls_version_blob\t%s\n' \
       "$PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB"
     pinned_ge_ffmpeg_playback_records
+    if pinned_ge_ffmpeg_crypto_module_absent; then
+      # SE4-P20 on GE-Proton11-19: no crypto build module (and the protocols GE adds, when pinned).
+      printf 'ffmpeg_crypto_module\tabsent\n'
+      [[ -z "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]] \
+        || printf 'ffmpeg_ge_extra_protocols\t%s\n' "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS"
+    else
     printf 'ffmpeg_crypto_build_origin\t%s\n' \
       "$PIN_FFMPEG_CRYPTO_BUILD_ORIGIN"
     printf 'ffmpeg_crypto_build_patch_sha256\t%s\n' \
@@ -720,6 +720,7 @@ source_realpath="$(cd "$SOURCE_DIR" && pwd -P)"
       "$ffmpeg_crypto_build_audit_sha256"
     printf 'ffmpeg_crypto_build_makefile_blob\t%s\n' \
       "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB"
+    fi
   fi
   printf 'ge_pre_rtsp_diff_check_status\t%s\n' "$ge_diff_check_status"
   printf 'ge_pre_rtsp_diff_check_sha256\t%s\n' "$ge_diff_check_baseline_sha256"
@@ -779,7 +780,11 @@ printf 'Wine source audit:        %s\n' "$SOURCE_AUDIT"
 if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
   printf 'FFmpeg security audit:     %s\n' "$FFMPEG_SECURITY_PATCH_AUDIT"
   printf 'FFmpeg source audit:       %s\n' "$FFMPEG_SOURCE_AUDIT"
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    printf 'FFmpeg crypto-build audit: none (no crypto build module; GE enables the crypto protocol)\n'
+  else
   printf 'FFmpeg crypto-build audit: %s\n' "$FFMPEG_CRYPTO_BUILD_AUDIT"
+  fi
 fi
 printf 'Prepared-state record:    %s\n' "$STATE_FILE"
 printf 'No compilation, packaging, Steam access, or publication occurred.\n'

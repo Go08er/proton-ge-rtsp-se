@@ -1,0 +1,96 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P13] mfmediaengine: do not loop a source that ends where it starts
+
+With looping on, media_engine_handle_ended() seeks to the start through
+media_engine_set_current_time(). That function completes a seek that
+lands within 1 ms of the end of a finite duration as the end of
+playback, and calls media_engine_handle_ended() again. When the
+duration is 1 ms or less, the start is such a seek, so the two
+functions call each other without end.
+
+Real media reaches it:
+- a WAV of 1 ms or less, over file: or HTTP;
+- an HLS playlist whose only segment lasts 1 ms;
+- an ADTS AAC file or a JPEG opened over file:. That source reports an
+  unknown duration as INT64_MIN, which the engine reads as a large
+  negative, finite duration.
+
+At the end of such a source, the cycle starts on the session-event
+thread, which handles MESessionEnded with the engine lock held, and
+overflows that thread's stack. The process does not end and the lock
+stays held, so every later call the application makes into the engine
+blocks: the game freezes. A seek of such a source while it plays
+(SetCurrentTime(), SetCurrentTimeEx(), or the engine's own seeks from
+OnVideoStreamTick()) enters the same cycle on the calling thread.
+
+The seek-to-end branch and media_engine_handle_ended() both come from
+the GE patch "winedmo: Open remote HLS playlists by URL". Looping did
+not recurse before it.
+
+The end test of the seek path is now a helper,
+media_engine_seek_ends_playback(), and media_engine_handle_ended()
+loops only when that helper says the seek to the start does not end
+playback. Otherwise the presentation ends as it does without looping.
+The seek path's own test is unchanged: the helper clamps the position
+the way the seek path already has before its test, so there it gives
+the same result as before.
+
+Nothing else closes the cycle. media_engine_handle_ended() is
+called only by the MESessionEnded handler and by the seek-to-end
+branch, and it calls media_engine_set_current_time() only to loop. That
+call now happens only when the same test, on the same state, says the
+seek will not take the seek-to-end branch; nothing between the two
+tests changes the pause flag or the duration. So neither function can
+reach itself through the other.
+
+With looping on, the application now sees for such a source one
+MF_MEDIA_ENGINE_EVENT_ENDED, no loop, and IsEnded() returning TRUE. The
+engine goes on answering calls, and a new source plays on it.
+
+The limit: with looping on, a source opened over file: whose duration
+the demuxer cannot determine, such as an ADTS AAC file or a JPEG, ends
+once; it does not loop as the application asked. Before this change it
+froze in the same cycle. Its duration is unknown, and this change does
+not tell an unknown duration from a short one.
+
+Rebased onto the series without 0046, no content change: the added and removed lines are
+the same; only the context and the line numbers differ.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -1062,13 +1062,23 @@ static HRESULT media_engine_set_rate(str
+ static HRESULT media_engine_set_current_time(struct media_engine *engine, double seektime);
+ static void media_engine_start_playback(struct media_engine *engine);
+ 
++/* Whether media_engine_set_current_time() completes a seek to seektime as the end of playback instead of seeking: it does
++ * for a seek that lands within 1 ms of the end of a finite duration, unless the engine is paused. */
++static BOOL media_engine_seek_ends_playback(const struct media_engine *engine, double seektime)
++{
++    return !(engine->flags & FLAGS_ENGINE_PAUSED) && isfinite(engine->duration)
++            && min(max(0, seektime), engine->duration) >= engine->duration - 0.001;
++}
++
+ static BOOL media_engine_handle_ended(struct media_engine *engine)
+ {
+     engine->buffering = FALSE;
+     if (engine->flags & FLAGS_ENGINE_IS_ENDED)
+         return FALSE;
+ 
+-    if (engine->flags & FLAGS_ENGINE_LOOP)
++    /* Looping seeks to the start. When the start already counts as the end (a duration of 1 ms or less), that seek would
++     * end playback again and come back here, without end: such a presentation ends as it does without looping. */
++    if ((engine->flags & FLAGS_ENGINE_LOOP) && !media_engine_seek_ends_playback(engine, 0.0))
+     {
+          media_engine_set_current_time(engine, 0.0);
+          return FALSE;
+@@ -2858,7 +2868,7 @@ static HRESULT media_engine_set_current_
+     if (FAILED(hr) || !(caps & MFSESSIONCAP_SEEK))
+         return hr;
+ 
+-    if (!(engine->flags & FLAGS_ENGINE_PAUSED) && isfinite(engine->duration) && seektime >= engine->duration - 0.001)
++    if (media_engine_seek_ends_playback(engine, seektime))
+     {
+         UINT64 generation = engine->source_generation;
+ 

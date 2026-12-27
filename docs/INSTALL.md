@@ -4,6 +4,9 @@ SE3 is experimental and intended for people comfortable debugging Proton.
 Keep another compatibility tool available. Nothing here promises a specific
 VR runtime or headset setup will work.
 
+SE4-P20, the development checkpoint on `main`, has no binary. To try it, build
+it yourself and install your own archive (see "Your own SE4-P20 build" below).
+
 ## Manual Steam installation
 
 Exit Steam first. Download the SE3 archive and `SHA256SUMS` from the SE3
@@ -57,8 +60,9 @@ your headset, network, Discord installation or game launch options.
 
 ## Your own source build
 
-Run the [automated source-build workflow](BUILDING.md). The resulting archive
-can be installed manually as above, or wrapped in the same Nix package:
+Run the [automated source-build workflow](BUILDING.md#build-se3-the-latest-release).
+The resulting archive can be installed manually as above, or wrapped in the
+same Nix package:
 
 ```nix
 programs.proton-ge-rtsp.package = pkgs.callPackage
@@ -74,6 +78,34 @@ Do not disable the Nix sandbox to pretend otherwise.
 Use the `se3` tag for Nix (SE2 users: the `se2` tag). SE1 users on Nix should keep using `se1-nix1`,
 not the original `se1` tag: it fixes a `callPackage` argument collision in
 the default remote-download path.
+
+## Your own SE4-P20 build
+
+Build it as described in [BUILDING.md](BUILDING.md#build-se4-p20-main). A good
+build ends with `Verified local build: …/proton-ge-11-19-rtsp-se4-p20.tar.gz`.
+Check the package as described there before its first start: Proton adds
+files to the folder when it starts, and the check fails after that.
+
+Then install it manually, as above, with your own archive:
+
+```sh
+mkdir -p "$HOME/.local/share/Steam/compatibilitytools.d"
+tar -xzf /path/to/your/proton-ge-11-19-rtsp-se4-p20.tar.gz \
+  -C "$HOME/.local/share/Steam/compatibilitytools.d"
+```
+
+and select `proton-ge-11-19-rtsp-se4-p20` in the game's Compatibility menu.
+`nix/prebuilt.nix` accepts only an SE3 archive. Install your SE4-P20 archive
+by hand.
+
+Differences from SE3 and SE4-P13 for the user:
+
+- There is only one DXVK, GE-Proton11-19's, for every game. SE4-P13's switch
+  `PROTON_DXVK_LEGACY` and the second DXVK are gone; SE4-P20 uses GE's
+  launcher unchanged.
+- `PROTON_HLS_UNCAP=1` lifts the 1080-line limit of the HLS quality choice.
+- What SE4-P20 changes and its known issues are in
+  [DEVELOPMENT.md](DEVELOPMENT.md).
 
 The package layout follows the
 [Nixpkgs GE package](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/pr/proton-ge-bin/package.nix)

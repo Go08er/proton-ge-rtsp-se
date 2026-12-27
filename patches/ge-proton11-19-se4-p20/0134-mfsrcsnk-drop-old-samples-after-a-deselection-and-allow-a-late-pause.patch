@@ -1,0 +1,231 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfsrcsnk: drop old samples after a deselection and allow a late pause
+
+- A stream that was deselected on a running source kept its requests and
+  its queued samples, also when packets of it were dropped meanwhile. Once
+  selected again, it could go on with samples from before that gap. The
+  requests are now dropped at once. The samples stay for a short
+  deselection, and are dropped with the first dropped packet or a seek.
+- Pause() failed once all samples had been delivered, although the last
+  ones were still playing. It is now accepted at that point.
+- The source passes on whether its streams share one clock.
+- When the source went on after a pause, it compared the queued reads with
+  the requests of one stream at a time. Requests open on several streams
+  got too few reads, and the last of them no sample. It now counts the
+  requests of all streams, and only reads that will be carried out.
+
+---
+diff --git a/dlls/mfsrcsnk/media_source.c b/dlls/mfsrcsnk/media_source.c
+index 64313cbb83e2e588b9f20c6c0e655bf081a7c147..0bf4bbee01217e70426ea31750225883d671080b 100644
+--- a/dlls/mfsrcsnk/media_source.c
++++ b/dlls/mfsrcsnk/media_source.c
+@@ -335,6 +335,7 @@ struct media_source
+     struct winedmo_demuxer winedmo_demuxer;
+     struct winedmo_stream winedmo_stream;
+     struct wine_mf_presentation_origin origin;
++    BOOL shared_clock;
+     UINT64 file_size;
+     UINT64 position;
+     INT64 duration;
+@@ -353,8 +354,12 @@ struct media_source
+         SOURCE_SHUTDOWN,
+     } state;
+     BOOL eop_queued;
++    BOOL ended; /* stopped by the end of the presentation, not by Stop() */
+     BOOL demux_eos;
+-    UINT pending_reads;
++    UINT pending_reads; /* reads queued since the last Start(), older ones are dropped */
++    /* Set while a read waits for the demuxer without cs. It is not in pending_reads. */
++    BOOL reading;
++    UINT64 reading_seek_count;
+     /* Seek done by the next read, seek_count counts the seeks requested. */
+     BOOL seek_pending;
+     INT64 seek_time;
+@@ -427,8 +432,14 @@ static HRESULT media_source_send_sample(struct media_source *source, UINT index,
+     IUnknown *token;
+     HRESULT hr;
+ 
+-    if (!(stream = media_stream_from_index(source, index)) || !stream->active)
++    if (!(stream = media_stream_from_index(source, index)))
+         return S_FALSE;
++    if (!stream->active)
++    {
++        /* The first packet skipped while deselected breaks continuity with the queued samples. */
++        object_queue_clear(&stream->samples);
++        return S_FALSE;
++    }
+ 
+     if (list_empty(&stream->tokens))
+     {
+@@ -485,11 +496,11 @@ static void media_stream_start(struct media_stream *stream, UINT index, const PR
+ 
+     TRACE("stream %p, index %u, position %s\n", stream, index, debugstr_propvar(position));
+ 
+-    if (position->vt != VT_EMPTY)
+-    {
++    /* A deselection cancels requests. Read-ahead is still valid until a seek or a gap. */
++    if (position->vt != VT_EMPTY || !stream->active)
+         object_queue_clear(&stream->tokens);
++    if (position->vt != VT_EMPTY)
+         object_queue_clear(&stream->samples);
+-    }
+ 
+     if (stream->active)
+     {
+@@ -502,7 +513,6 @@ static void media_stream_start(struct media_stream *stream, UINT index, const PR
+     {
+         struct list samples = LIST_INIT(samples);
+         IMFSample *sample;
+-        UINT token_count;
+ 
+         list_move_head(&samples, &stream->samples);
+         while (object_queue_pop(&samples, (IUnknown **)&sample) != E_PENDING)
+@@ -510,13 +520,29 @@ static void media_stream_start(struct media_stream *stream, UINT index, const PR
+             media_source_send_sample(source, index, sample);
+             IMFSample_Release(sample);
+         }
+-
+-        token_count = list_count(&stream->tokens);
+-        while (!source->demux_eos && source->pending_reads < token_count)
+-            queue_media_source_read(source);
+     }
+ }
+ 
++/* Reads are dropped while the source is paused. Every open request needs its own read, whichever
++ * stream it is for. */
++static void media_source_resume_reads(struct media_source *source)
++{
++    UINT i, read_count = source->pending_reads, token_count = 0;
++
++    if (source->demux_eos)
++        return;
++
++    /* The current read delivers its sample, unless there was a seek since it began. */
++    if (source->reading && source->reading_seek_count == source->seek_count)
++        read_count++;
++
++    for (i = 0; i < source->stream_count; i++)
++        token_count += list_count(&source->streams[i]->tokens);
++
++    for (; read_count < token_count; read_count++)
++        queue_media_source_read(source);
++}
++
+ static HRESULT media_source_start(struct media_source *source, IMFPresentationDescriptor *descriptor,
+         GUID *format, PROPVARIANT *position)
+ {
+@@ -593,7 +619,10 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+         struct media_stream *stream = source->streams[i];
+         media_stream_start(stream, source->stream_map[i], position);
+     }
++    if (position->vt == VT_EMPTY)
++        media_source_resume_reads(source);
+     source->state = SOURCE_RUNNING;
++    source->ended = FALSE;
+ 
+     queue_media_event_value(source->queue, seeking ? MESourceSeeked : MESourceStarted, position);
+     if (source->demux_eos)
+@@ -652,6 +681,7 @@ static HRESULT media_source_stop(struct media_source *source)
+     }
+ 
+     source->state = SOURCE_STOPPED;
++    source->ended = FALSE;
+     queue_media_event_value(source->queue, MESourceStopped, NULL);
+     return S_OK;
+ }
+@@ -696,6 +726,7 @@ static HRESULT media_source_pause(struct media_source *source)
+     }
+ 
+     source->state = SOURCE_PAUSED;
++    source->ended = FALSE;
+     queue_media_event_value(source->queue, MESourcePaused, NULL);
+     return S_OK;
+ }
+@@ -799,6 +830,7 @@ static HRESULT media_source_send_eos(struct media_source *source, struct media_s
+ 
+     media_source_queue_end_of_presentation(source);
+     source->state = SOURCE_STOPPED;
++    source->ended = TRUE;
+     return S_OK;
+ }
+ 
+@@ -819,12 +851,15 @@ static HRESULT media_source_read(struct media_source *source)
+     if (source->state != SOURCE_RUNNING)
+         return S_OK;
+     source->seek_pending = FALSE;
++    source->reading = TRUE;
++    source->reading_seek_count = seek_count;
+ 
+     LeaveCriticalSection(&source->cs);
+     if (seek && (status = winedmo_demuxer_seek(source->winedmo_demuxer, seek_time)))
+         WARN("Failed to seek to %I64d, status %#lx\n", seek_time, status);
+     hr = demuxer_read_sample(source->winedmo_demuxer, &index, &sample);
+     EnterCriticalSection(&source->cs);
++    source->reading = FALSE;
+ 
+     /* Data from before a seek, or the source was stopped or shut down meanwhile. */
+     if (source->seek_count != seek_count || (source->state != SOURCE_RUNNING && source->state != SOURCE_PAUSED))
+@@ -865,12 +900,13 @@ static HRESULT media_source_async_read(struct media_source *source, IMFAsyncResu
+ 
+     EnterCriticalSection(&source->demux_cs);
+     EnterCriticalSection(&source->cs);
+-    source->pending_reads--;
+ 
+-    if (params->generation != source->generation)
+-        hr = S_OK;
+-    else if (FAILED(hr = media_source_read(source)))
+-        WARN("Failed to request sample, hr %#lx\n", hr);
++    if (params->generation == source->generation)
++    {
++        source->pending_reads--;
++        if (FAILED(hr = media_source_read(source)))
++            WARN("Failed to request sample, hr %#lx\n", hr);
++    }
+ 
+     LeaveCriticalSection(&source->cs);
+     LeaveCriticalSection(&source->demux_cs);
+@@ -1540,6 +1576,9 @@ static HRESULT WINAPI media_source_CreatePresentationDescriptor(IMFMediaSource *
+         if (FAILED(hr = IMFPresentationDescriptor_SetBlob(*descriptor, &MF_WINE_PD_PRESENTATION_ORIGIN,
+                 (const BYTE *)&source->origin, sizeof(source->origin))))
+             WARN("Failed to set presentation origin, hr %#lx\n", hr);
++        if (source->shared_clock
++                && FAILED(hr = IMFPresentationDescriptor_SetUINT32(*descriptor, &MF_WINE_PD_SHARED_CLOCK, 1)))
++            WARN("Failed to set shared clock, hr %#lx\n", hr);
+ 
+         for (i = 0; i < source->stream_count; ++i)
+         {
+@@ -1578,6 +1617,7 @@ static HRESULT WINAPI media_source_Start(IMFMediaSource *iface, IMFPresentationD
+         hr = MF_E_UNSUPPORTED_TIME_FORMAT;
+     else if (SUCCEEDED(hr = async_start_params_create(descriptor, format, position, ++source->generation, &op)))
+     {
++        source->pending_reads = 0;
+         hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &source->async_start_iface, op);
+         IUnknown_Release(op);
+     }
+@@ -1617,7 +1657,8 @@ static HRESULT WINAPI media_source_Pause(IMFMediaSource *iface)
+ 
+     if (source->state == SOURCE_SHUTDOWN)
+         hr = MF_E_SHUTDOWN;
+-    else if (source->state != SOURCE_RUNNING)
++    /* The last samples may still be playing when all of them have been delivered. */
++    else if (source->state != SOURCE_RUNNING && !source->ended)
+         hr = MF_E_INVALID_STATE_TRANSITION;
+     else
+         hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &source->async_pause_iface, NULL);
+@@ -2055,6 +2096,7 @@ static HRESULT media_source_async_create(struct media_source *source, IMFAsyncRe
+ {
+     IUnknown *state = IMFAsyncResult_GetStateNoAddRef(result);
+     UINT i, stream_count;
++    UINT32 flags;
+     NTSTATUS status;
+     HRESULT hr;
+ 
+@@ -2082,6 +2124,8 @@ static HRESULT media_source_async_create(struct media_source *source, IMFAsyncRe
+         goto done;
+     }
+     winedmo_demuxer_get_origin(source->winedmo_demuxer, &source->origin);
++    if (!winedmo_demuxer_get_flags(source->winedmo_demuxer, &flags))
++        source->shared_clock = !!(flags & WINEDMO_DEMUXER_FLAG_SHARED_CLOCK);
+ 
+     if (!(source->stream_map = calloc(stream_count, sizeof(*source->stream_map)))
+             || !(source->streams = calloc(stream_count, sizeof(*source->streams))))

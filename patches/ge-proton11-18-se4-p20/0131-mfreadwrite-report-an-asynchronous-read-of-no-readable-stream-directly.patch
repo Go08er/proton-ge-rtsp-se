@@ -1,0 +1,51 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: report an asynchronous read of no readable stream directly
+
+An asynchronous ReadSample() whose index names no readable stream (a
+deselected stream, an index past the reader's streams, or
+MF_SOURCE_READER_FIRST_VIDEO_STREAM or
+MF_SOURCE_READER_FIRST_AUDIO_STREAM when that stream is deselected or
+missing) queued its error on a stub stream that carries the requested
+index. source_reader_response_ready() indexes the reader's stream
+array with that index. If the slot shows a pending read, it decrements
+that count and posts a sample-ready command with the index stored in
+the slot, and the command indexes the array with that value. For an
+index outside the array, the constant indices included, this reads
+there, can decrement a count there, and can dispatch with a stream
+index read from there. For a deselected stream with an in-range index,
+the error is charged to that stream. If an earlier read of that stream
+is pending, the error takes that read's count. If none is, the read
+gets no callback and its error response stays queued.
+
+Report the error from the read command itself: one callback with the
+lookup's status, the requested index, MF_SOURCE_READERF_ERROR, a zero
+timestamp and no sample. The read command already reports a source
+that fails to start from the command itself.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -2679,7 +2679,7 @@
+ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
+-    struct media_stream *stream, stub_stream = { .requests = 1 };
++    struct media_stream *stream;
+     struct source_reader_async_command *command;
+     struct stream_response *response;
+     DWORD stream_index, stream_flags;
+@@ -2722,8 +2722,11 @@
+                 }
+                 else
+                 {
+-                    stub_stream.index = command->u.read.stream_index;
+-                    source_reader_queue_response(reader, &stub_stream, hr, MF_SOURCE_READERF_ERROR, 0, NULL);
++                    /* The read names no readable stream, so there is no stream to queue the error on. */
++                    status = hr;
++                    stream_index = command->u.read.stream_index;
++                    stream_flags = MF_SOURCE_READERF_ERROR;
++                    report_sample = TRUE;
+                 }
+             }
+             else

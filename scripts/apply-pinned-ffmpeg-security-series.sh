@@ -216,7 +216,7 @@ if [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" ]]; then
 fi
 
 # SE4-P13 freeze (Q2): the read-only exports companion applies after the wake-fd one (its hls.c preimage is the wake-fd
-# postimage). Every file it touches is bound by a pinned postimage blob, which is that file's final blob.
+# postimage). Every file it touches is bound by a pinned postimage blob.
 if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
   exports_patch="$(pinned_ge_ffmpeg_exports_patch)"
   pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$exports_patch"
@@ -228,6 +228,20 @@ if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
   done < <(pinned_ge_ffmpeg_exports_blob_entries)
   printf 'exports_patch_sha256\t%s\nexports_blobs\t%s\n' \
     "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" "$PIN_FFMPEG_EXPORTS_BLOBS" >>"$audit_tmp"
+fi
+
+# The HLS and RTMP companion applies last (its hls.c preimage is the exports postimage), so its blobs are the final ones.
+if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+  hls_rtmp_patch="$(pinned_ge_ffmpeg_hls_rtmp_patch)"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$hls_rtmp_patch"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --whitespace=error-all -- "$hls_rtmp_patch"
+  while IFS=$'\t' read -r hls_rtmp_path hls_rtmp_blob; do
+    [[ "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" hash-object --no-filters -- "$hls_rtmp_path")" == "$hls_rtmp_blob" ]] \
+      || pinned_ge_fail "FFmpeg HLS and RTMP companion postimage of $hls_rtmp_path differs from the pin"
+    expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$hls_rtmp_path" | LC_ALL=C sort -u)"
+  done < <(pinned_ge_ffmpeg_hls_rtmp_blob_entries)
+  printf 'hls_rtmp_patch_sha256\t%s\nhls_rtmp_blobs\t%s\n' \
+    "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" "$PIN_FFMPEG_HLS_RTMP_BLOBS" >>"$audit_tmp"
 fi
 
 pinned_ge_git -C "$SOURCE_DIR/ffmpeg" diff --check

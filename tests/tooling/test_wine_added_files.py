@@ -9,6 +9,11 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/audit-wine-added-files.py'
+# The current pin's series and the patch of it that adds include/wine/mforigin.h (SE4-P15: re-pointed from SE2-P19b's 0071;
+# SE4-P16: to SE4-P16's; SE4-P17: to SE4-P17's; SE4-P18: to SE4-P18's; SE4-P19: to SE4-P19's; SE4-P20: to SE4-P20's).
+SERIES = ROOT / 'patches/series-ge-proton11-18-se4-p20'
+ORIGIN_PATCH = 'ge-proton11-18-se4-p20/0001-winedmo-retain-bounded-network-and-origin-contract.patch'
+SERIES_PATCHES = 68   # SE4-P20 on p20-src-4: SE4-P19's 59, then 0123 to 0128 and 0130 to 0132
 spec = importlib.util.spec_from_file_location('added_files', SCRIPT)
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -41,8 +46,8 @@ class AddedFilesTests(unittest.TestCase):
     def result(self):
         return audit.audit(self.tree, self.series, self.patches)
 
-    def test_exact_0071_omission_red_and_registration_green(self):
-        patch = ROOT / 'patches/ge-proton11-7-se2-p19b/0071-mfreadwrite-map-source-origin-metadata.patch'
+    def test_exact_origin_header_omission_red_and_registration_green(self):
+        patch = ROOT / 'patches' / ORIGIN_PATCH
         (self.patches / 'one.patch').write_bytes(patch.read_bytes())
         header = patch.read_text().split('+++ b/include/wine/mforigin.h\n', 1)[1].split('\n--- ', 1)[0]
         self.write('include/wine/mforigin.h', '\n'.join(line[1:] for line in header.splitlines() if line.startswith('+')) + '\n')
@@ -54,11 +59,10 @@ class AddedFilesTests(unittest.TestCase):
         self.assertEqual(len(self.result()[1]), 1)
         self.assertEqual(self.result()[2], [])
 
-    def test_all_69_paths_are_enumerated(self):
-        count, added = audit.added_files(ROOT / 'patches/series-ge-proton11-7-se2-p19b', ROOT / 'patches')
-        self.assertEqual(count, 69)
-        self.assertEqual(added, {'include/wine/mforigin.h':
-                                'ge-proton11-7-se2-p19b/0071-mfreadwrite-map-source-origin-metadata.patch'})
+    def test_current_series_paths_are_enumerated(self):
+        count, added = audit.added_files(SERIES, ROOT / 'patches')
+        self.assertEqual(count, SERIES_PATCHES)
+        self.assertEqual(added, {'include/wine/mforigin.h': ORIGIN_PATCH})
 
     def test_comments_substrings_and_wrong_variable_do_not_register(self):
         self.added('include/wine/mforigin.h')

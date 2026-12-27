@@ -1,0 +1,1083 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfplat: start the system time source from its current position at any rate
+
+A start from the current position, after a stop or a pause, scaled the
+system time of the start by the rate. At any rate other than 1 the time
+then began far from where it was held, and below rate 1 it was negative.
+
+Keep the start offset and count from the system time of the start. Rate 1
+gives the same result as before.
+
+---
+diff --git a/dlls/mfplat/main.c b/dlls/mfplat/main.c
+index 3081d3097023225fb1b98b77a3fc20e8c43f8090..5225f6e1ec298c86c96579d030aff6c608edaf21 100644
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -8513,11 +8513,9 @@ static HRESULT WINAPI system_time_source_sink_OnClockStart(IMFClockStateSink *if
+     {
+         if (start_offset == PRESENTATION_CURRENT_POSITION)
+         {
++            /* Go on from the time held, zero after a stop, and count from this start at the current rate. */
+             if (state != MFCLOCK_STATE_RUNNING)
+-            {
+-                source->start_offset -= system_time;
+-                source->system_time = 0;
+-            }
++                source->system_time = system_time;
+         }
+         else
+         {
+diff --git a/dlls/mfplat/tests/mfplat.c b/dlls/mfplat/tests/mfplat.c
+index 5868c1325d7cd15c57daabca42e1b555fb4859fa..9b489700c912236e68059cbb6e4335fd8877c3f8 100644
+--- a/dlls/mfplat/tests/mfplat.c
++++ b/dlls/mfplat/tests/mfplat.c
+@@ -523,6 +523,7 @@ static HRESULT (WINAPI *pD3D12CreateDevice)(IUnknown *adapter, D3D_FEATURE_LEVEL
+         REFIID iid, void **device);
+ 
+ static HRESULT (WINAPI *pCoGetApartmentType)(APTTYPE *type, APTTYPEQUALIFIER *qualifier);
++static HRESULT (WINAPI *pMFCreatePresentationClock)(IMFPresentationClock **clock);
+ 
+ static HRESULT (WINAPI *pMFCopyImage)(BYTE *dest, LONG deststride, const BYTE *src, LONG srcstride,
+         DWORD width, DWORD lines);
+@@ -1842,6 +1843,852 @@ static void test_source_resolver(void)
+     IMFAsyncCallback_Release(&callback2->IMFAsyncCallback_iface);
+ }
+ 
++static const GUID CLSID_WineDMOByteStreamHandler = {0x317df618,0x5e5a,0x468a,{0x9f,0x15,0xd8,0x27,0xa9,0xa0,0x81,0x62}};
++
++/* An event subscription that resubscribes after each event and stops at the first failure. */
++struct shutdown_chain
++{
++    IMFAsyncCallback IMFAsyncCallback_iface;
++    LONG refcount;
++    MediaEventType awaited;
++    HANDLE answered;
++    LONG invoked;
++    LONG seen_awaited;
++    LONG shutdown_errors;
++    HRESULT end_hr;
++};
++
++static struct shutdown_chain *impl_from_shutdown_chain(IMFAsyncCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct shutdown_chain, IMFAsyncCallback_iface);
++}
++
++static HRESULT WINAPI shutdown_chain_QueryInterface(IMFAsyncCallback *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IMFAsyncCallback) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFAsyncCallback_AddRef((*obj = iface));
++        return S_OK;
++    }
++
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI shutdown_chain_AddRef(IMFAsyncCallback *iface)
++{
++    return InterlockedIncrement(&impl_from_shutdown_chain(iface)->refcount);
++}
++
++static ULONG WINAPI shutdown_chain_Release(IMFAsyncCallback *iface)
++{
++    struct shutdown_chain *chain = impl_from_shutdown_chain(iface);
++    ULONG refcount = InterlockedDecrement(&chain->refcount);
++
++    if (!refcount)
++    {
++        CloseHandle(chain->answered);
++        free(chain);
++    }
++
++    return refcount;
++}
++
++static HRESULT WINAPI shutdown_chain_GetParameters(IMFAsyncCallback *iface, DWORD *flags, DWORD *queue)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI shutdown_chain_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
++{
++    struct shutdown_chain *chain = impl_from_shutdown_chain(iface);
++    IMFMediaEventGenerator *generator;
++    IMFMediaEvent *event;
++    MediaEventType type;
++    HRESULT hr, status;
++
++    InterlockedIncrement(&chain->invoked);
++    generator = (IMFMediaEventGenerator *)IMFAsyncResult_GetStateNoAddRef(result);
++
++    if (FAILED(hr = IMFMediaEventGenerator_EndGetEvent(generator, result, &event)))
++    {
++        chain->end_hr = hr;
++        SetEvent(chain->answered);
++        return S_OK;
++    }
++
++    hr = IMFMediaEvent_GetType(event, &type);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IMFMediaEvent_GetStatus(event, &status);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    IMFMediaEvent_Release(event);
++
++    if (type == MEError && status == MF_E_SHUTDOWN)
++        InterlockedIncrement(&chain->shutdown_errors);
++    if (type == chain->awaited)
++    {
++        InterlockedIncrement(&chain->seen_awaited);
++        SetEvent(chain->answered);
++    }
++
++    if (FAILED(hr = IMFMediaEventGenerator_BeginGetEvent(generator, iface, (IUnknown *)generator)))
++    {
++        chain->end_hr = hr;
++        SetEvent(chain->answered);
++    }
++
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl shutdown_chain_vtbl =
++{
++    shutdown_chain_QueryInterface,
++    shutdown_chain_AddRef,
++    shutdown_chain_Release,
++    shutdown_chain_GetParameters,
++    shutdown_chain_Invoke,
++};
++
++static struct shutdown_chain *create_shutdown_chain(MediaEventType awaited)
++{
++    struct shutdown_chain *chain = calloc(1, sizeof(*chain));
++
++    chain->IMFAsyncCallback_iface.lpVtbl = &shutdown_chain_vtbl;
++    chain->refcount = 1;
++    chain->awaited = awaited;
++    chain->answered = CreateEventW(NULL, TRUE, FALSE, NULL);
++    ok(!!chain->answered, "CreateEventW failed, error %lu.\n", GetLastError());
++
++    return chain;
++}
++
++static struct shutdown_chain *subscribe_shutdown_chain(IMFMediaSource *source, MediaEventType awaited)
++{
++    struct shutdown_chain *chain = create_shutdown_chain(awaited);
++    HRESULT hr;
++
++    hr = IMFMediaSource_BeginGetEvent(source, &chain->IMFAsyncCallback_iface, (IUnknown *)source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    return chain;
++}
++
++/* The subscriber was answered: it saw the event it waits for, or its subscription ended with
++ * MF_E_SHUTDOWN. */
++static BOOL shutdown_chain_answered(struct shutdown_chain *chain, DWORD timeout)
++{
++    if (WaitForSingleObject(chain->answered, timeout))
++        return FALSE;
++    return chain->seen_awaited || chain->end_hr == MF_E_SHUTDOWN;
++}
++
++/* A work item that only signals an event when it runs. */
++struct signal_item
++{
++    IMFAsyncCallback IMFAsyncCallback_iface;
++    LONG refcount;
++    HANDLE event;
++};
++
++static struct signal_item *impl_from_signal_item(IMFAsyncCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct signal_item, IMFAsyncCallback_iface);
++}
++
++static HRESULT WINAPI signal_item_QueryInterface(IMFAsyncCallback *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IMFAsyncCallback) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFAsyncCallback_AddRef((*obj = iface));
++        return S_OK;
++    }
++
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI signal_item_AddRef(IMFAsyncCallback *iface)
++{
++    return InterlockedIncrement(&impl_from_signal_item(iface)->refcount);
++}
++
++static ULONG WINAPI signal_item_Release(IMFAsyncCallback *iface)
++{
++    struct signal_item *item = impl_from_signal_item(iface);
++    ULONG refcount = InterlockedDecrement(&item->refcount);
++
++    if (!refcount)
++    {
++        CloseHandle(item->event);
++        free(item);
++    }
++
++    return refcount;
++}
++
++static HRESULT WINAPI signal_item_GetParameters(IMFAsyncCallback *iface, DWORD *flags, DWORD *queue)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI signal_item_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
++{
++    SetEvent(impl_from_signal_item(iface)->event);
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl signal_item_vtbl =
++{
++    signal_item_QueryInterface,
++    signal_item_AddRef,
++    signal_item_Release,
++    signal_item_GetParameters,
++    signal_item_Invoke,
++};
++
++/* Puts a work item on the standard work queue and waits for it to run. Success means that it
++ * ran behind the normal-priority work these tests queued there before it. */
++static BOOL wait_standard_queue(DWORD timeout)
++{
++    struct signal_item *item = calloc(1, sizeof(*item));
++    DWORD ret = WAIT_TIMEOUT;
++    HRESULT hr;
++
++    item->IMFAsyncCallback_iface.lpVtbl = &signal_item_vtbl;
++    item->refcount = 1;
++    item->event = CreateEventW(NULL, TRUE, FALSE, NULL);
++    ok(!!item->event, "CreateEventW failed, error %lu.\n", GetLastError());
++
++    hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &item->IMFAsyncCallback_iface, NULL);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    if (hr == S_OK)
++        ret = WaitForSingleObject(item->event, timeout);
++    IMFAsyncCallback_Release(&item->IMFAsyncCallback_iface);
++
++    return ret == WAIT_OBJECT_0;
++}
++
++static IMFByteStream *create_resource_byte_stream(const WCHAR *name)
++{
++    IMFByteStream *stream;
++    const BYTE *data;
++    HRSRC resource;
++    ULONG length;
++    HRESULT hr;
++
++    resource = FindResourceW(NULL, name, (const WCHAR *)RT_RCDATA);
++    ok(resource != 0, "FindResourceW %s failed, error %lu.\n", debugstr_w(name), GetLastError());
++    data = LockResource(LoadResource(GetModuleHandleW(NULL), resource));
++    length = SizeofResource(GetModuleHandleW(NULL), resource);
++
++    hr = MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, &stream);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IMFByteStream_Write(stream, data, length, &length);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    hr = IMFByteStream_SetCurrentPosition(stream, 0);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    return stream;
++}
++
++/* Finishes a source creation in its callback and hands the source over under a lock. A source
++ * that nobody claims is shut down. */
++struct create_source_callback
++{
++    IMFAsyncCallback IMFAsyncCallback_iface;
++    LONG refcount;
++    IMFByteStreamHandler *handler;
++    CRITICAL_SECTION cs;
++    HANDLE done;
++    IMFMediaSource *source;
++    BOOL abandoned;
++};
++
++static struct create_source_callback *impl_from_create_source_callback(IMFAsyncCallback *iface)
++{
++    return CONTAINING_RECORD(iface, struct create_source_callback, IMFAsyncCallback_iface);
++}
++
++static void shutdown_unclaimed_source(IMFMediaSource *source)
++{
++    IMFMediaSource_Shutdown(source);
++    IMFMediaSource_Release(source);
++}
++
++static HRESULT WINAPI create_source_callback_QueryInterface(IMFAsyncCallback *iface, REFIID riid, void **obj)
++{
++    if (IsEqualIID(riid, &IID_IMFAsyncCallback) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        IMFAsyncCallback_AddRef((*obj = iface));
++        return S_OK;
++    }
++
++    *obj = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI create_source_callback_AddRef(IMFAsyncCallback *iface)
++{
++    return InterlockedIncrement(&impl_from_create_source_callback(iface)->refcount);
++}
++
++static ULONG WINAPI create_source_callback_Release(IMFAsyncCallback *iface)
++{
++    struct create_source_callback *callback = impl_from_create_source_callback(iface);
++    ULONG refcount = InterlockedDecrement(&callback->refcount);
++
++    if (!refcount)
++    {
++        if (callback->source)
++            shutdown_unclaimed_source(callback->source);
++        IMFByteStreamHandler_Release(callback->handler);
++        CloseHandle(callback->done);
++        DeleteCriticalSection(&callback->cs);
++        free(callback);
++    }
++
++    return refcount;
++}
++
++static HRESULT WINAPI create_source_callback_GetParameters(IMFAsyncCallback *iface, DWORD *flags, DWORD *queue)
++{
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI create_source_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
++{
++    struct create_source_callback *callback = impl_from_create_source_callback(iface);
++    IMFMediaSource *source = NULL;
++    IUnknown *object = NULL;
++    MF_OBJECT_TYPE type;
++
++    if (SUCCEEDED(IMFByteStreamHandler_EndCreateObject(callback->handler, result, &type, &object)))
++        IUnknown_QueryInterface(object, &IID_IMFMediaSource, (void **)&source);
++    if (object)
++        IUnknown_Release(object);
++
++    EnterCriticalSection(&callback->cs);
++    if (!callback->abandoned)
++    {
++        callback->source = source;
++        source = NULL;
++    }
++    LeaveCriticalSection(&callback->cs);
++    if (source)
++        shutdown_unclaimed_source(source);
++    SetEvent(callback->done);
++
++    return S_OK;
++}
++
++static const IMFAsyncCallbackVtbl create_source_callback_vtbl =
++{
++    create_source_callback_QueryInterface,
++    create_source_callback_AddRef,
++    create_source_callback_Release,
++    create_source_callback_GetParameters,
++    create_source_callback_Invoke,
++};
++
++static IMFMediaSource *create_handler_source(IMFByteStreamHandler *handler, const WCHAR *name)
++{
++    struct create_source_callback *callback = calloc(1, sizeof(*callback));
++    IMFMediaSource *source;
++    IMFByteStream *stream;
++    HRESULT hr;
++
++    callback->IMFAsyncCallback_iface.lpVtbl = &create_source_callback_vtbl;
++    callback->refcount = 1;
++    IMFByteStreamHandler_AddRef((callback->handler = handler));
++    InitializeCriticalSection(&callback->cs);
++    callback->done = CreateEventW(NULL, TRUE, FALSE, NULL);
++    ok(!!callback->done, "CreateEventW failed, error %lu.\n", GetLastError());
++
++    stream = create_resource_byte_stream(name);
++    hr = IMFByteStreamHandler_BeginCreateObject(handler, stream, NULL, MF_RESOLUTION_MEDIASOURCE, NULL, NULL,
++            &callback->IMFAsyncCallback_iface, NULL);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    if (hr == S_OK)
++        WaitForSingleObject(callback->done, 5000);
++
++    EnterCriticalSection(&callback->cs);
++    source = callback->source;
++    callback->source = NULL;
++    callback->abandoned = TRUE;
++    LeaveCriticalSection(&callback->cs);
++
++    IMFAsyncCallback_Release(&callback->IMFAsyncCallback_iface);
++    IMFByteStream_Release(stream);
++
++    return source;
++}
++
++/* Polls the generator for its next event until timeout ms have passed. */
++static IMFMediaEvent *poll_media_event(IMFMediaEventGenerator *generator, DWORD timeout)
++{
++    DWORD start = GetTickCount();
++    IMFMediaEvent *event;
++    HRESULT hr;
++
++    for (;;)
++    {
++        if ((hr = IMFMediaEventGenerator_GetEvent(generator, MF_EVENT_FLAG_NO_WAIT, &event)) == S_OK)
++            return event;
++        ok(hr == MF_E_NO_EVENTS_AVAILABLE, "Unexpected hr %#lx.\n", hr);
++        if (hr != MF_E_NO_EVENTS_AVAILABLE || GetTickCount() - start >= timeout)
++            return NULL;
++        Sleep(1);
++    }
++}
++
++struct notice_source
++{
++    IMFMediaSource *source;
++    IMFPresentationDescriptor *pd;
++    IMFMediaStream *streams[4];
++    unsigned int stream_count;
++};
++
++/* Waits for an event of the given type, keeping the streams of the MENewStream events before it. */
++static BOOL wait_notice_event(IMFMediaEventGenerator *generator, struct notice_source *test,
++        MediaEventType type, DWORD timeout)
++{
++    DWORD start = GetTickCount(), elapsed;
++    MediaEventType event_type;
++    IMFMediaEvent *event;
++    PROPVARIANT value;
++    HRESULT hr;
++
++    for (;;)
++    {
++        elapsed = GetTickCount() - start;
++        if (elapsed >= timeout || !(event = poll_media_event(generator, timeout - elapsed)))
++            return FALSE;
++
++        hr = IMFMediaEvent_GetType(event, &event_type);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        if (test && event_type == MENewStream && test->stream_count < ARRAY_SIZE(test->streams))
++        {
++            PropVariantInit(&value);
++            hr = IMFMediaEvent_GetValue(event, &value);
++            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++            if (value.vt == VT_UNKNOWN && SUCCEEDED(IUnknown_QueryInterface(value.punkVal, &IID_IMFMediaStream,
++                    (void **)&test->streams[test->stream_count])))
++                test->stream_count++;
++            PropVariantClear(&value);
++        }
++        IMFMediaEvent_Release(event);
++
++        if (event_type == type)
++            return TRUE;
++    }
++}
++
++/* Waits for the answer to a sample request, MEMediaSample or MEEndOfStream, until timeout ms after start. */
++static MediaEventType wait_stream_answer(IMFMediaStream *stream, DWORD start, DWORD timeout)
++{
++    MediaEventType type;
++    IMFMediaEvent *event;
++    DWORD elapsed;
++    HRESULT hr;
++
++    for (;;)
++    {
++        elapsed = GetTickCount() - start;
++        if (elapsed >= timeout || !(event = poll_media_event((IMFMediaEventGenerator *)stream, timeout - elapsed)))
++            return MEUnknown;
++
++        hr = IMFMediaEvent_GetType(event, &type);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        IMFMediaEvent_Release(event);
++
++        if (type == MEMediaSample || type == MEEndOfStream)
++            return type;
++    }
++}
++
++static BOOL start_notice_source(struct notice_source *test)
++{
++    PROPVARIANT position;
++    HRESULT hr;
++
++    hr = IMFMediaSource_CreatePresentationDescriptor(test->source, &test->pd);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    PropVariantInit(&position);
++    hr = IMFMediaSource_Start(test->source, test->pd, &GUID_NULL, &position);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    return wait_notice_event((IMFMediaEventGenerator *)test->source, test, MESourceStarted, 5000);
++}
++
++static void release_notice_source(struct notice_source *test)
++{
++    unsigned int i;
++
++    if (test->source)
++    {
++        IMFMediaSource_Shutdown(test->source);
++        IMFMediaSource_Release(test->source);
++    }
++    for (i = 0; i < test->stream_count; ++i)
++        IMFMediaStream_Release(test->streams[i]);
++    if (test->pd)
++        IMFPresentationDescriptor_Release(test->pd);
++    memset(test, 0, sizeof(*test));
++}
++
++/* A Stop or Pause that Shutdown drops is still answered. */
++static void test_notice_dropped_command(IMFByteStreamHandler *handler, BOOL pause)
++{
++    const char *name = pause ? "Pause then shutdown" : "Stop then shutdown";
++    unsigned int i, sent = 0, by_event = 0, by_shutdown = 0;
++    struct notice_source test = {0};
++    DWORD start = GetTickCount();
++    struct shutdown_chain *chain;
++    BOOL answered;
++    HRESULT hr;
++
++    for (i = 0; i < 16 && GetTickCount() - start < 10000; ++i)
++    {
++        if (!(test.source = create_handler_source(handler, L"test-h264.mp4")))
++        {
++            skip("%s: the media source was not created.\n", name);
++            break;
++        }
++        if (!start_notice_source(&test))
++        {
++            skip("%s: the media source did not start.\n", name);
++            release_notice_source(&test);
++            break;
++        }
++
++        chain = subscribe_shutdown_chain(test.source, pause ? MESourcePaused : MESourceStopped);
++        hr = pause ? IMFMediaSource_Pause(test.source) : IMFMediaSource_Stop(test.source);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        if (hr == S_OK)
++            ++sent;
++        hr = IMFMediaSource_Shutdown(test.source);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++        answered = shutdown_chain_answered(chain, 2000);
++        ok(answered, "%s %u: the waiting subscriber was not answered, hr %#lx.\n", name, i, chain->end_hr);
++        ok(!chain->shutdown_errors, "%s %u: got %ld shutdown errors.\n", name, i, chain->shutdown_errors);
++        if (chain->seen_awaited)
++            ++by_event;
++        else if (answered)
++            ++by_shutdown;
++
++        IMFAsyncCallback_Release(&chain->IMFAsyncCallback_iface);
++        release_notice_source(&test);
++        if (!answered)
++            break;
++    }
++
++    trace("%s: %u commands sent, %u answered by the event, %u by the shutdown.\n", name, sent, by_event, by_shutdown);
++}
++
++/* The subscriber awaiting a dropped Start is answered without receiving MEError(MF_E_SHUTDOWN). */
++static void test_notice_dropped_start(IMFByteStreamHandler *handler)
++{
++    static const char name[] = "Start then shutdown";
++    unsigned int i, sent = 0, by_event = 0, by_shutdown = 0;
++    struct notice_source test = {0};
++    DWORD start = GetTickCount();
++    struct shutdown_chain *chain;
++    PROPVARIANT position;
++    BOOL answered;
++    HRESULT hr;
++
++    for (i = 0; i < 16 && GetTickCount() - start < 10000; ++i)
++    {
++        if (!(test.source = create_handler_source(handler, L"test-h264.mp4")))
++        {
++            skip("%s: the media source was not created.\n", name);
++            break;
++        }
++        hr = IMFMediaSource_CreatePresentationDescriptor(test.source, &test.pd);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++        chain = subscribe_shutdown_chain(test.source, MESourceStarted);
++        PropVariantInit(&position);
++        hr = IMFMediaSource_Start(test.source, test.pd, &GUID_NULL, &position);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        if (hr == S_OK)
++            ++sent;
++        hr = IMFMediaSource_Shutdown(test.source);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++        answered = shutdown_chain_answered(chain, 2000);
++        ok(answered, "%s %u: the waiting subscriber was not answered, hr %#lx.\n", name, i, chain->end_hr);
++        ok(!chain->shutdown_errors, "%s %u: got %ld shutdown errors.\n", name, i, chain->shutdown_errors);
++        if (chain->seen_awaited)
++            ++by_event;
++        else if (answered)
++            ++by_shutdown;
++
++        IMFAsyncCallback_Release(&chain->IMFAsyncCallback_iface);
++        release_notice_source(&test);
++        if (!answered)
++            break;
++    }
++
++    trace("%s: %u commands sent, %u answered by the event, %u by the shutdown.\n", name, sent, by_event, by_shutdown);
++}
++
++/* A running source, with or without a clock and an end of presentation. Of these, only a source
++ * that has ended and still holds its clock wakes its subscriber at Shutdown. */
++static void test_notice_running(IMFByteStreamHandler *handler, const char *name, BOOL use_clock,
++        BOOL remove_clock, BOOL reach_end)
++{
++    BOOL expect_wake = use_clock && !remove_clock && reach_end;
++    IMFPresentationClock *clock = NULL;
++    IMFClockConsumer *consumer = NULL;
++    struct notice_source test = {0};
++    struct shutdown_chain *chain;
++    MediaEventType type;
++    unsigned int i;
++    DWORD start;
++    HRESULT hr;
++
++    if (!(test.source = create_handler_source(handler, L"test-h264.mp4")))
++    {
++        skip("%s: the media source was not created.\n", name);
++        return;
++    }
++
++    if (use_clock)
++    {
++        if (FAILED(hr = IMFMediaSource_QueryInterface(test.source, &IID_IMFClockConsumer, (void **)&consumer)))
++        {
++            skip("%s: the media source does not take a presentation clock.\n", name);
++            goto done;
++        }
++        if (!pMFCreatePresentationClock)
++        {
++            skip("%s: the presentation clock factory is not available.\n", name);
++            goto done;
++        }
++        hr = pMFCreatePresentationClock(&clock);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++        hr = IMFClockConsumer_SetPresentationClock(consumer, clock);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    }
++
++    if (!start_notice_source(&test))
++    {
++        skip("%s: the media source did not start.\n", name);
++        goto done;
++    }
++
++    if (reach_end)
++    {
++        if (!test.stream_count)
++        {
++            skip("%s: the media source reported no stream.\n", name);
++            goto done;
++        }
++
++        start = GetTickCount();
++        for (i = 0, type = MEUnknown; i < 16 && type != MEEndOfStream; ++i)
++        {
++            hr = IMFMediaStream_RequestSample(test.streams[0], NULL);
++            ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++            if (FAILED(hr) || (type = wait_stream_answer(test.streams[0], start, 5000)) == MEUnknown)
++                break;
++        }
++        if (type != MEEndOfStream)
++        {
++            skip("%s: the stream did not reach its end.\n", name);
++            goto done;
++        }
++        if (!wait_notice_event((IMFMediaEventGenerator *)test.source, NULL, MEEndOfPresentation, 5000))
++        {
++            skip("%s: the media source did not end its presentation.\n", name);
++            goto done;
++        }
++    }
++
++    if (remove_clock)
++    {
++        hr = IMFClockConsumer_SetPresentationClock(consumer, NULL);
++        ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    }
++
++    chain = subscribe_shutdown_chain(test.source, MEUnknown);
++    hr = IMFMediaSource_Shutdown(test.source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    if (expect_wake)
++    {
++        ok(WaitForSingleObject(chain->answered, 2000) == WAIT_OBJECT_0,
++                "%s: the waiting subscriber was not woken.\n", name);
++        ok(chain->end_hr == MF_E_SHUTDOWN, "%s: got hr %#lx.\n", name, chain->end_hr);
++    }
++    else
++    {
++        ok(wait_standard_queue(2000), "%s: the standard work queue did not run a work item.\n", name);
++        ok(!chain->invoked, "%s: the subscriber was called %ld times.\n", name, chain->invoked);
++    }
++    ok(!chain->shutdown_errors, "%s: got %ld shutdown errors.\n", name, chain->shutdown_errors);
++    IMFAsyncCallback_Release(&chain->IMFAsyncCallback_iface);
++
++done:
++    if (consumer)
++        IMFClockConsumer_Release(consumer);
++    if (clock)
++        IMFPresentationClock_Release(clock);
++    release_notice_source(&test);
++}
++
++/* After a completed Stop with no command pending, the subscription stays idle at Shutdown, and a
++ * second Shutdown, a polling GetEvent and a new BeginGetEvent return MF_E_SHUTDOWN. */
++static void test_notice_stopped(IMFByteStreamHandler *handler)
++{
++    static const char name[] = "Stopped";
++    struct shutdown_chain *chain, *chain2;
++    struct notice_source test = {0};
++    IMFMediaEvent *event;
++    HRESULT hr;
++
++    if (!(test.source = create_handler_source(handler, L"test-h264.mp4")))
++    {
++        skip("%s: the media source was not created.\n", name);
++        return;
++    }
++    if (!start_notice_source(&test))
++    {
++        skip("%s: the media source did not start.\n", name);
++        goto done;
++    }
++    hr = IMFMediaSource_Stop(test.source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    if (!wait_notice_event((IMFMediaEventGenerator *)test.source, NULL, MESourceStopped, 5000))
++    {
++        skip("%s: the media source did not stop.\n", name);
++        goto done;
++    }
++
++    chain = subscribe_shutdown_chain(test.source, MEUnknown);
++    hr = IMFMediaSource_Shutdown(test.source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(wait_standard_queue(2000), "%s: the standard work queue did not run a work item.\n", name);
++    ok(!chain->invoked, "%s: the subscriber was called %ld times.\n", name, chain->invoked);
++
++    hr = IMFMediaSource_Shutdown(test.source);
++    ok(hr == MF_E_SHUTDOWN, "Unexpected hr %#lx.\n", hr);
++    event = NULL;
++    hr = IMFMediaSource_GetEvent(test.source, MF_EVENT_FLAG_NO_WAIT, &event);
++    ok(hr == MF_E_SHUTDOWN, "Unexpected hr %#lx.\n", hr);
++    if (SUCCEEDED(hr) && event)
++        IMFMediaEvent_Release(event);
++    chain2 = create_shutdown_chain(MEUnknown);
++    hr = IMFMediaSource_BeginGetEvent(test.source, &chain2->IMFAsyncCallback_iface, (IUnknown *)test.source);
++    ok(hr == MF_E_SHUTDOWN, "Unexpected hr %#lx.\n", hr);
++    ok(wait_standard_queue(2000), "%s: the standard work queue did not run a work item.\n", name);
++    ok(!chain->invoked, "%s: the subscriber was called %ld times.\n", name, chain->invoked);
++    ok(!chain2->invoked, "%s: the late subscriber was called %ld times.\n", name, chain2->invoked);
++
++    IMFAsyncCallback_Release(&chain2->IMFAsyncCallback_iface);
++    IMFAsyncCallback_Release(&chain->IMFAsyncCallback_iface);
++done:
++    release_notice_source(&test);
++}
++
++/* After Shutdown the source is freed by its last release, and nothing calls its old subscriber. */
++static void test_notice_final_release(IMFByteStreamHandler *handler)
++{
++    static const char name[] = "Final release";
++    struct notice_source test = {0};
++    struct shutdown_chain *chain;
++    IMFMediaSource *source;
++    unsigned int i;
++    ULONG refcount;
++    DWORD start;
++    HRESULT hr;
++
++    if (!(test.source = create_handler_source(handler, L"test-h264.mp4")))
++    {
++        skip("%s: the media source was not created.\n", name);
++        return;
++    }
++    if (!start_notice_source(&test))
++    {
++        skip("%s: the media source did not start.\n", name);
++        release_notice_source(&test);
++        return;
++    }
++    hr = IMFMediaSource_Stop(test.source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    if (!wait_notice_event((IMFMediaEventGenerator *)test.source, NULL, MESourceStopped, 5000))
++    {
++        skip("%s: the media source did not stop.\n", name);
++        release_notice_source(&test);
++        return;
++    }
++
++    chain = subscribe_shutdown_chain(test.source, MEUnknown);
++    hr = IMFMediaSource_Shutdown(test.source);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++    ok(wait_standard_queue(2000), "%s: the standard work queue did not run a work item.\n", name);
++
++    source = test.source;
++    test.source = NULL;
++    for (i = 0; i < test.stream_count; ++i)
++        IMFMediaStream_Release(test.streams[i]);
++    test.stream_count = 0;
++    IMFPresentationDescriptor_Release(test.pd);
++    test.pd = NULL;
++
++    /* A finished work item can hold the source until its queue releases it. */
++    start = GetTickCount();
++    for (;;)
++    {
++        IMFMediaSource_AddRef(source);
++        if ((refcount = IMFMediaSource_Release(source)) <= 1 || GetTickCount() - start >= 2000)
++            break;
++        Sleep(1);
++    }
++    ok(refcount == 1, "%s: got refcount %lu.\n", name, refcount);
++    refcount = IMFMediaSource_Release(source);
++    ok(!refcount, "%s: got refcount %lu.\n", name, refcount);
++
++    ok(wait_standard_queue(2000), "%s: the standard work queue did not run a work item.\n", name);
++    ok(!chain->invoked, "%s: the subscriber was called %ld times.\n", name, chain->invoked);
++    IMFAsyncCallback_Release(&chain->IMFAsyncCallback_iface);
++}
++
++static void test_source_shutdown_notice(void)
++{
++    IMFByteStreamHandler *handler;
++    HRESULT hr;
++
++    hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
++    ok(hr == S_OK, "Failed to start up, hr %#lx.\n", hr);
++
++    if (FAILED(hr = CoCreateInstance(&CLSID_WineDMOByteStreamHandler, NULL, CLSCTX_INPROC_SERVER,
++            &IID_IMFByteStreamHandler, (void **)&handler)))
++    {
++        skip("The byte stream handler is not available, hr %#lx.\n", hr);
++        MFShutdown();
++        return;
++    }
++
++    test_notice_dropped_command(handler, FALSE);
++    test_notice_dropped_command(handler, TRUE);
++    test_notice_dropped_start(handler);
++    test_notice_running(handler, "Ended with a clock", TRUE, FALSE, TRUE);
++    test_notice_running(handler, "Ended, clock removed", TRUE, TRUE, TRUE);
++    test_notice_running(handler, "Ended without a clock", FALSE, FALSE, TRUE);
++    test_notice_running(handler, "Running with a clock", TRUE, FALSE, FALSE);
++    test_notice_stopped(handler);
++    test_notice_final_release(handler);
++
++    IMFByteStreamHandler_Release(handler);
++
++    hr = MFShutdown();
++    ok(hr == S_OK, "Failed to shut down, hr %#lx.\n", hr);
++}
++
+ static void init_functions(void)
+ {
+     HMODULE mod = GetModuleHandleA("mfplat.dll");
+@@ -1892,6 +2739,11 @@ static void init_functions(void)
+         X(D3D12CreateDevice);
+     }
+ 
++    if ((mod = LoadLibraryA("mf.dll")))
++    {
++        X(MFCreatePresentationClock);
++    }
++
+     mod = GetModuleHandleA("ole32.dll");
+ 
+     X(CoGetApartmentType);
+@@ -5392,6 +6244,160 @@ static void test_system_time_source(void)
+     IMFPresentationTimeSource_Release(time_source);
+ }
+ 
++/* Whether a time that the system time source scaled by a rate that is not an integer is the expected one. The elapsed
++ * system time is converted to a float, which keeps 24 bits, and the product is truncated, so the tolerance grows with
++ * the elapsed time. */
++static BOOL time_source_rate_close(LONGLONG time, LONGLONG expected, LONGLONG elapsed)
++{
++    LONGLONG diff = time > expected ? time - expected : expected - time;
++
++    return diff <= 1 + (elapsed < 0 ? -elapsed : elapsed) / (1 << 22);
++}
++
++/* Starts from the current position at rates other than 1, through the time source's state sink. The time counts from
++ * the start at the source's rate: after a stop, and on a new source, it starts from zero, and after a pause it goes on
++ * from the time held. */
++static void test_system_time_source_rate(void)
++{
++    IMFPresentationTimeSource *time_source;
++    IMFClockStateSink *statesink;
++    LONGLONG time, offset;
++    MFTIME systime, start;
++    HRESULT hr;
++
++    hr = MFCreateSystemTimeSource(&time_source);
++    ok(hr == S_OK, "Failed to create time source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_QueryInterface(time_source, &IID_IMFClockStateSink, (void **)&statesink);
++    ok(hr == S_OK, "Failed to get sink interface, hr %#lx.\n", hr);
++
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    if (systime < 10000000)
++    {
++        skip("The system time is less than a second, too close to zero to tell the start offsets apart.\n");
++        goto done;
++    }
++
++    /* INVALID -> RUNNING at rate 2. */
++    hr = IMFClockStateSink_OnClockSetRate(statesink, 0, 2.0f);
++    ok(hr == S_OK, "Failed to set rate, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, 10, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time == 2 * (systime - 10), "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime));
++
++    /* STOPPED -> RUNNING at rate 2. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 567);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(!time, "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time), wine_dbgstr_longlong(systime));
++    hr = IMFClockStateSink_OnClockStart(statesink, 20, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time == 2 * (systime - 20), "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime));
++
++    /* RUNNING -> RUNNING keeps the time. */
++    offset = time - 2 * systime;
++    hr = IMFClockStateSink_OnClockStart(statesink, 30, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time - 2 * systime == offset, "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime));
++
++    /* PAUSED -> RUNNING by a restart at rate 2. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, 40, 0);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockPause(statesink, 50);
++    ok(hr == S_OK, "Failed to pause source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockRestart(statesink, 60);
++    ok(hr == S_OK, "Failed to restart source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time == 20 + 2 * (systime - 60), "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime));
++
++    /* PAUSED -> RUNNING by a start from the current position at rate 2 goes on from the time held. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, 40, 0);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockPause(statesink, 50);
++    ok(hr == S_OK, "Failed to pause source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, 60, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time == 20 + 2 * (systime - 60), "Unexpected time stamp %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime));
++
++    /* STOPPED -> RUNNING at rate 0.5, started at the current system time. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockSetRate(statesink, 0, 0.5f);
++    ok(hr == S_OK, "Failed to set rate, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &start);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, start, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time_source_rate_close(time, (systime - start) / 2, systime - start), "Unexpected time stamp %s, %s, %s.\n",
++            wine_dbgstr_longlong(time), wine_dbgstr_longlong(systime), wine_dbgstr_longlong(start));
++
++    /* An explicit offset at rate 0.5. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &start);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, start, 70);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time_source_rate_close(time, 70 + (systime - start) / 2, systime - start),
++            "Unexpected time stamp %s, %s, %s.\n", wine_dbgstr_longlong(time), wine_dbgstr_longlong(systime),
++            wine_dbgstr_longlong(start));
++
++    /* A zero rate is refused, and the rate stays 0.5. */
++    hr = IMFClockStateSink_OnClockSetRate(statesink, 0, 0.0f);
++    ok(hr == MF_E_UNSUPPORTED_RATE, "Unexpected hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &start);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, start, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time_source_rate_close(time, (systime - start) / 2, systime - start), "Unexpected time stamp %s, %s, %s.\n",
++            wine_dbgstr_longlong(time), wine_dbgstr_longlong(systime), wine_dbgstr_longlong(start));
++
++    /* A rate change does not fold the time since the start: a later read counts all of it at the new rate. */
++    hr = IMFClockStateSink_OnClockStop(statesink, 0);
++    ok(hr == S_OK, "Failed to stop source, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &start);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockStart(statesink, start, PRESENTATION_CURRENT_POSITION);
++    ok(hr == S_OK, "Failed to start source, hr %#lx.\n", hr);
++    hr = IMFClockStateSink_OnClockSetRate(statesink, 0, 2.0f);
++    ok(hr == S_OK, "Failed to set rate, hr %#lx.\n", hr);
++    hr = IMFPresentationTimeSource_GetCorrelatedTime(time_source, 0, &time, &systime);
++    ok(hr == S_OK, "Failed to get time %#lx.\n", hr);
++    ok(time == 2 * (systime - start), "Unexpected time stamp %s, %s, %s.\n", wine_dbgstr_longlong(time),
++            wine_dbgstr_longlong(systime), wine_dbgstr_longlong(start));
++
++done:
++    IMFClockStateSink_Release(statesink);
++    IMFPresentationTimeSource_Release(time_source);
++}
++
+ static void test_MFInvokeCallback(void)
+ {
+     struct test_callback *callback;
+@@ -14037,6 +15043,7 @@ START_TEST(mfplat)
+     test_system_memory_aligned_buffer();
+     test_MFCreateLegacyMediaBufferOnMFMediaBuffer();
+     test_source_resolver();
++    test_source_shutdown_notice();
+     test_MFCreateAsyncResult();
+     test_allocate_queue();
+     test_MFLockSharedWorkQueue();
+@@ -14049,6 +15056,7 @@ START_TEST(mfplat)
+     test_event_queue();
+     test_presentation_descriptor();
+     test_system_time_source();
++    test_system_time_source_rate();
+     test_MFInvokeCallback();
+     test_stream_descriptor();
+     test_MFCalculateImageSize();

@@ -14,8 +14,9 @@
       verify-pinned-ge-artifact.sh call): `pinned-final` with the key, `passed` without (runtime cases: tests/tooling/resume-build.sh).
   D8b (P1 run 4): piper's CMakeLists.txt staged with its fmt/spdlog URLs local (piper re-configures on every make under GE-Proton11-14):
       exact, idempotent, refuses a changed version, a duplicated anchor or a differing existing copy.
-  D5  launcher policy dxvk-legacy-verified-ge14: the chain 0002-...-ge14 then 0003, the dual-DXVK predicate, and 0002-ge14 carries
-      exactly 0002's added and removed lines (only its context is refreshed).
+  D5  launcher policy dxvk-legacy-verified-ge14: still loads (SE4-P13's historical pin) and is one of the dual-DXVK policies that
+      SE4-P16 commit C repealed, so the policy table refuses it and names the repeal; 0002-ge14 (kept as the historical pins'
+      record) carries exactly 0002's added and removed lines (only its context is refreshed).
 """
 import os
 from pathlib import Path
@@ -154,9 +155,10 @@ class PinLoader(unittest.TestCase):   # D7, D8, D5
     def test_ge14_launcher_policy(self):
         text = base_config('ge-proton11-12-se4-p12.env', replace={
             'PIN_PROTON_LAUNCHER_POLICY=dxvk-legacy-verified\n': 'PIN_PROTON_LAUNCHER_POLICY=dxvk-legacy-verified-ge14\n'})
-        proc = self.load(text, 'pinned_ge_launcher_patch_files; pinned_ge_policy_has_dxvk_legacy && echo dual')
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(proc.stdout.splitlines(), [str(L0002_GE14), str(ROOT / 'patches/proton/0003-launcher-verify-dxvk-legacy-set.patch'), 'dual'])
+        proc = self.load(text, 'pinned_ge_policy_is_repealed_dxvk_legacy && echo repealed; pinned_ge_launcher_patch_files')
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.splitlines(), ['repealed'])
+        self.assertIn('was repealed with the dual-DXVK mode (SE4-P16 commit C)', proc.stderr)
         proc = self.load(text.replace('dxvk-legacy-verified-ge14', 'dxvk-legacy-verified-ge15'))
         self.assertNotEqual(proc.returncode, 0)
 
@@ -414,11 +416,9 @@ class FinalDiffCheckValue(unittest.TestCase):
         proc = subprocess.run(['bash', str(ROOT / 'tests/tooling/resume-build.sh')], env=env, capture_output=True, text=True, timeout=900)
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
 
-    def test_preparation_requires_both_writer_lines(self):
-        """G1: verify-preparation's static build-record list names the build script's writer line for both values."""
-        vp = (ROOT / 'scripts/verify-preparation.sh').read_text()
+    def test_build_writes_both_values(self):
+        """G1: the build script has a writer line for both values. (SE4-P15 commit A cut verify-preparation's spelling list of it.)"""
         for value in ('passed', 'pinned-final'):
-            self.assertIn("    'final_diff_check_baseline_match\\t%s' \\\n" % value, vp, value)
             self.assertIn("printf 'final_diff_check_baseline_match\\t%s\\n'" % value, BUILD.read_text(), value)
 
     def test_p13_pin_expects_pinned_final(self):

@@ -1,0 +1,358 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mp3dmod: give each input's time to the frame that starts in it
+
+The decoder ignored the time given with each input. It counted from 0
+after every flush, so after a seek the times of the samples began at 0
+again.
+
+Remember where each input begins, and use its time, if it has one, for the
+first frame that starts in it. The other frames follow the one before.
+
+---
+diff --git a/dlls/mp3dmod/mp3dmod.c b/dlls/mp3dmod/mp3dmod.c
+index e542644c7b1f1232a7b8fabbbc78d9297212d5a8..73325e1c93b157a17c12eafce5a1c7d8ee5e51b3 100644
+--- a/dlls/mp3dmod/mp3dmod.c
++++ b/dlls/mp3dmod/mp3dmod.c
+@@ -34,6 +34,7 @@
+ #include "mferror.h"
+ #include "mftransform.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ 
+ #include "initguid.h"
+ DEFINE_GUID(WMMEDIATYPE_Audio, 0x73647561,0x0000,0x0010,0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71);
+@@ -43,6 +44,14 @@ DEFINE_GUID(WMFORMAT_WaveFormatEx,  0x05589f81,0xc356,0x11ce,0xbf,0x01,0x00,0xaa
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mp3dmod);
+ 
++struct input
++{
++    struct list entry;
++    INT64 pos;
++    BOOL has_time;
++    REFERENCE_TIME time;
++};
++
+ struct mp3_decoder
+ {
+     IUnknown IUnknown_inner;
+@@ -58,6 +67,10 @@ struct mp3_decoder
+     IMediaBuffer *buffer;
+     REFERENCE_TIME timestamp;
+ 
++    /* The inputs in which no frame has started yet, and the number of bytes fed so far. */
++    struct list inputs;
++    INT64 fed;
++
+     BOOL draining;
+ };
+ 
+@@ -99,6 +112,18 @@ static ULONG WINAPI Unknown_AddRef(IUnknown *iface)
+     return refcount;
+ }
+ 
++static void clear_inputs(struct mp3_decoder *decoder)
++{
++    struct input *input, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(input, next, &decoder->inputs, struct input, entry)
++    {
++        list_remove(&input->entry);
++        free(input);
++    }
++    decoder->fed = 0;
++}
++
+ static ULONG WINAPI Unknown_Release(IUnknown *iface)
+ {
+     struct mp3_decoder *This = impl_from_IUnknown(iface);
+@@ -110,6 +135,7 @@ static ULONG WINAPI Unknown_Release(IUnknown *iface)
+     {
+         if (This->buffer)
+             IMediaBuffer_Release(This->buffer);
++        clear_inputs(This);
+         if (This->intype_set)
+             MoFreeMediaType(&This->intype);
+         MoFreeMediaType(&This->outtype);
+@@ -434,6 +460,7 @@ static HRESULT WINAPI MediaObject_Flush(IMediaObject *iface)
+         IMediaBuffer_Release(dmo->buffer);
+     dmo->buffer = NULL;
+     dmo->timestamp = 0;
++    clear_inputs(dmo);
+ 
+     /* mpg123 doesn't give us a way to flush, so just close and reopen the feed. */
+     mpg123_close(dmo->mh);
+@@ -474,6 +501,7 @@ static HRESULT WINAPI MediaObject_ProcessInput(IMediaObject *iface, DWORD index,
+     IMediaBuffer *buffer, DWORD flags, REFERENCE_TIME timestamp, REFERENCE_TIME timelength)
+ {
+     struct mp3_decoder *This = impl_from_IMediaObject(iface);
++    struct input *input;
+     HRESULT hr;
+     BYTE *data;
+     DWORD len;
+@@ -498,16 +526,45 @@ static HRESULT WINAPI MediaObject_ProcessInput(IMediaObject *iface, DWORD index,
+     if (FAILED(hr))
+         return hr;
+ 
++    if (!(input = malloc(sizeof(*input))))
++        return E_OUTOFMEMORY;
++
+     err = mpg123_feed(This->mh, data, len);
+     if (err != MPG123_OK)
+     {
++        free(input);
+         ERR("mpg123_feed() failed: %s\n", mpg123_strerror(This->mh));
+         return E_FAIL;
+     }
+ 
++    input->pos = This->fed;
++    input->has_time = !!(flags & DMO_INPUT_DATA_BUFFERF_TIME);
++    input->time = timestamp;
++    list_add_tail(&This->inputs, &input->entry);
++    This->fed += len;
++
+     return S_OK;
+ }
+ 
++/* The time of an input belongs to the first frame that starts in it.
++ * All other frames follow the one before. */
++static void update_timestamp(struct mp3_decoder *decoder)
++{
++    INT64 pos = mpg123_framepos64(decoder->mh);
++    struct input *input, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(input, next, &decoder->inputs, struct input, entry)
++    {
++        if (input->pos > pos)
++            break;
++        /* Skip an input in which no frame starts. */
++        if (input->has_time && (&next->entry == &decoder->inputs || next->pos > pos))
++            decoder->timestamp = input->time;
++        list_remove(&input->entry);
++        free(input);
++    }
++}
++
+ static DWORD get_framesize(DMO_MEDIA_TYPE *type)
+ {
+     WAVEFORMATEX *format = (WAVEFORMATEX *)type->pbFormat;
+@@ -523,7 +580,7 @@ static REFERENCE_TIME get_frametime(DMO_MEDIA_TYPE *type)
+ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *buffers, DWORD *status)
+ {
+     struct mp3_decoder *This = impl_from_IMediaObject(iface);
+-    REFERENCE_TIME time = 0, frametime;
++    REFERENCE_TIME time = 0, start = 0, frametime;
+     DWORD len, maxlen, framesize;
+     int got_data = 0;
+     size_t written;
+@@ -575,6 +632,7 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
+         }
+ 
+         while ((err = mpg123_read(This->mh, data + len, framesize, &written)) == MPG123_NEW_FORMAT);
++        update_timestamp(This);
+         if (err == MPG123_NEED_MORE)
+         {
+             IMediaBuffer_Release(This->buffer);
+@@ -588,6 +646,9 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
+         if (written < framesize)
+             ERR("short write: %Id/%lu\n", written, framesize);
+ 
++        if (!got_data)
++            start = This->timestamp;
++        This->timestamp += frametime;
+         got_data = 1;
+ 
+         len += framesize;
+@@ -601,8 +662,7 @@ static HRESULT WINAPI MediaObject_ProcessOutput(IMediaObject *iface, DWORD flags
+     {
+         buffers[0].dwStatus |= (DMO_OUTPUT_DATA_BUFFERF_TIME | DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH);
+         buffers[0].rtTimelength = time;
+-        buffers[0].rtTimestamp = This->timestamp;
+-        This->timestamp += time;
++        buffers[0].rtTimestamp = start;
+         return S_OK;
+     }
+     return S_FALSE;
+@@ -1192,6 +1252,7 @@ static HRESULT create_mp3_decoder(IUnknown *outer, REFIID iid, void **obj)
+     This->IMFTransform_iface.lpVtbl = &IMFTransform_vtbl;
+     This->ref = 1;
+     This->outer = outer ? outer : &This->IUnknown_inner;
++    list_init(&This->inputs);
+ 
+     mpg123_init();
+     This->mh = mpg123_new(NULL, &err);
+diff --git a/dlls/mp3dmod/tests/mp3dmod.c b/dlls/mp3dmod/tests/mp3dmod.c
+index 655224da7caa90bd045c8b65496165554f919e7e..79d1d6f26bc66565a1bbf158e816314361e19697 100644
+--- a/dlls/mp3dmod/tests/mp3dmod.c
++++ b/dlls/mp3dmod/tests/mp3dmod.c
+@@ -364,6 +364,162 @@ static void test_convert(void)
+     ok(outbuf.refcount == 1, "Got outstanding refcount %ld.\n", outbuf.refcount);
+ }
+ 
++static void test_timestamps(void)
++{
++    static const BYTE mp3hdr[] = {0xff,0xfb,0x14,0xc4};
++    /* A frame has 96 bytes and lasts 24 ms. */
++    static const struct
++    {
++        const char *name;
++        struct
++        {
++            DWORD len;
++            BOOL has_time;
++            REFERENCE_TIME time;
++        }
++        inputs[8];
++        DWORD output_size;
++        REFERENCE_TIME times[5];
++    }
++    tests[] =
++    {
++        {
++            "one frame per input",
++            {{96, TRUE, 200000000}, {96, TRUE, 200240000}, {96, TRUE, 200480000}, {96, TRUE, 200720000}},
++            1152, {200000000, 200240000, 200480000, 200720000},
++        },
++        {
++            "two frames per input",
++            {{192, TRUE, 200000000}, {192, TRUE, 200480000}},
++            1152, {200000000, 200240000, 200480000, 200720000},
++        },
++        {
++            "split frames",
++            {{60, TRUE, 200000000}, {60, TRUE, 200240000}, {60, TRUE, 0}, {60, TRUE, 200480000},
++                {60, TRUE, 200720000}, {84, TRUE, 0}},
++            1152, {200000000, 200240000, 200480000, 200720000},
++        },
++        {
++            "time on the first input only",
++            {{96, TRUE, 200000000}, {96}, {96}, {96}},
++            1152, {200000000, 200240000, 200480000, 200720000},
++        },
++        {
++            "time on a later input only",
++            {{96}, {96}, {96, TRUE, 200000000}, {96}},
++            1152, {0, 240000, 200000000, 200240000},
++        },
++        {
++            "gap",
++            {{96, TRUE, 0}, {96, TRUE, 240000}, {96, TRUE, 350000000}, {96, TRUE, 350240000}},
++            1152, {0, 240000, 350000000, 350240000},
++        },
++        {
++            "negative time",
++            {{96, TRUE, -300000}, {96, TRUE, -60000}, {96, TRUE, 180000}, {96, TRUE, 420000}},
++            1152, {-300000, -60000, 180000, 420000},
++        },
++        {
++            "two frames per output",
++            {{96, TRUE, 0}, {96, TRUE, 1000000}, {192, TRUE, 2000000}},
++            2304, {0, 2000000},
++        },
++        {
++            "time in the middle of an output",
++            {{96}, {288, TRUE, 1000000}},
++            2304, {0, 1240000},
++        },
++    };
++    struct test_buffer outbuf = {.IMediaBuffer_iface = {&Buffer_vtbl}, .refcount = 1};
++    struct test_buffer inbuf = {.IMediaBuffer_iface = {&Buffer_vtbl}, .refcount = 1};
++    DMO_MEDIA_TYPE in = {{0}}, out = {{0}};
++    MPEGLAYER3WAVEFORMAT mp3fmt = {{0}};
++    DMO_OUTPUT_DATA_BUFFER output;
++    unsigned int i, j, k, count;
++    WAVEFORMATEX wavfmt = {0};
++    BYTE stream[4 * 96] = {0};
++    IMediaObject *dmo;
++    DWORD status, pos;
++    HRESULT hr;
++
++    for (i = 0; i < sizeof(stream); i += 96)
++        memcpy(stream + i, mp3hdr, sizeof(mp3hdr));
++
++    hr = CoCreateInstance(&CLSID_CMP3DecMediaObject, NULL, CLSCTX_INPROC_SERVER,
++            &IID_IMediaObject, (void **)&dmo);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    mp3fmt.wfx.wFormatTag = WAVE_FORMAT_MPEGLAYER3;
++    mp3fmt.wfx.nChannels = 2;
++    mp3fmt.wfx.nSamplesPerSec = 48000;
++    in.majortype = MEDIATYPE_Audio;
++    in.subtype = WMMEDIASUBTYPE_MP3;
++    in.formattype = FORMAT_WaveFormatEx;
++    in.cbFormat = sizeof(mp3fmt);
++    in.pbFormat = (BYTE *)&mp3fmt;
++    hr = IMediaObject_SetInputType(dmo, 0, &in, 0);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    wavfmt.wFormatTag = WAVE_FORMAT_PCM;
++    wavfmt.nChannels = 1;
++    wavfmt.nSamplesPerSec = 48000;
++    wavfmt.nAvgBytesPerSec = 48000;
++    wavfmt.nBlockAlign = 1;
++    wavfmt.wBitsPerSample = 8;
++    out.majortype = MEDIATYPE_Audio;
++    out.subtype = MEDIASUBTYPE_PCM;
++    out.formattype = FORMAT_WaveFormatEx;
++    out.cbFormat = sizeof(wavfmt);
++    out.pbFormat = (BYTE *)&wavfmt;
++    hr = IMediaObject_SetOutputType(dmo, 0, &out, 0);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    for (i = 0; i < ARRAY_SIZE(tests); ++i)
++    {
++        winetest_push_context("%s", tests[i].name);
++
++        /* The times and the data of the test before must be gone after a flush. */
++        hr = IMediaObject_Flush(dmo);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++        for (j = pos = count = 0; j < ARRAY_SIZE(tests[i].inputs) && tests[i].inputs[j].len; ++j)
++        {
++            inbuf.len = tests[i].inputs[j].len;
++            memcpy(inbuf.data, stream + pos, inbuf.len);
++            pos += inbuf.len;
++            hr = IMediaObject_ProcessInput(dmo, 0, &inbuf.IMediaBuffer_iface,
++                    tests[i].inputs[j].has_time ? DMO_INPUT_DATA_BUFFERF_TIME : 0, tests[i].inputs[j].time, 0);
++            ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++            for (k = 0; k < 8; ++k)
++            {
++                memset(&output, 0, sizeof(output));
++                output.pBuffer = &outbuf.IMediaBuffer_iface;
++                outbuf.len = 0;
++                outbuf.maxlen = tests[i].output_size;
++                hr = IMediaObject_ProcessOutput(dmo, 0, 1, &output, &status);
++                if (hr != S_OK)
++                    break;
++                ok(output.dwStatus & O_TIME, "Got status %#lx.\n", output.dwStatus);
++                ok(output.rtTimelength == samplelen(outbuf.len, 48000), "Got length %s.\n",
++                        wine_dbgstr_longlong(output.rtTimelength));
++                if (count < ARRAY_SIZE(tests[i].times))
++                    ok(output.rtTimestamp == tests[i].times[count], "Got time %s of output %u, expected %s.\n",
++                            wine_dbgstr_longlong(output.rtTimestamp), count,
++                            wine_dbgstr_longlong(tests[i].times[count]));
++                ++count;
++            }
++            ok(hr == S_FALSE, "Got hr %#lx.\n", hr);
++        }
++        ok(count == 4 * 1152 / tests[i].output_size, "Got %u outputs.\n", count);
++
++        winetest_pop_context();
++    }
++
++    IMediaObject_Release(dmo);
++    ok(inbuf.refcount == 1, "Got outstanding refcount %ld.\n", inbuf.refcount);
++}
++
+ static const GUID IID_test_outer = {0xdeadbeef,0,0,{0,0,0,0,0,0,0,0x66}};
+ 
+ static HRESULT WINAPI Outer_QueryInterface(IUnknown *iface, REFIID iid, void **obj)
+@@ -805,6 +961,7 @@ START_TEST(mp3dmod)
+     IMediaObject_Release(dmo);
+ 
+     test_convert();
++    test_timestamps();
+     test_aggregation();
+     test_stream_info();
+     test_media_types();

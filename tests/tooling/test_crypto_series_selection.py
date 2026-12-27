@@ -5,7 +5,8 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-NEW = ROOT / 'config/ge-proton11-9-se2-p20.env'
+# The newest pin with a crypto build module; GE-Proton11-19 enables the protocol itself.
+NEW = ROOT / 'config/ge-proton11-16-se4-p19.env'
 OLD = ROOT / 'config/ge-proton11-7-se2-p19b2.env'
 
 

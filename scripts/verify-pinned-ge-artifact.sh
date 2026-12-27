@@ -126,9 +126,6 @@ pinned_ge_require_complete_build_contrib "$SOURCE_DIR" "$CONTRIB_MANIFEST"
 [[ "$(pinned_ge_repo_state_digest "$SOURCE_DIR" "$CONTRIB_MANIFEST")" \
     == "$(pinned_ge_state_value "$PREPARED_STATE" root_repo_state_sha256)" ]] \
   || pinned_ge_fail "built source differs beyond the validated build-contrib cache"
-# Dual DXVK: the exported legacy tree is excluded from the root state digest,
-# so it is re-hashed against the pin and every prepared-state record.
-pinned_ge_require_dxvk_legacy_state "$SOURCE_DIR" "$PREPARED_STATE"
 for repo_state_record in \
     'wine:wine_repo_state_sha256' \
     'dxvk:dxvk_repo_state_sha256' \
@@ -207,37 +204,10 @@ done
 [[ "$(pinned_ge_state_value "$INVOCATION" proton_launcher_patch_sha256)" \
     == "$(pinned_ge_state_value "$PREPARED_STATE" proton_launcher_patch_sha256)" ]] \
   || pinned_ge_fail "artifact invocation launcher-patch digest differs from prepared state"
-if pinned_ge_dxvk_legacy_enabled; then
-  for state_file_to_check in "$INVOCATION" "$PREPARED_STATE"; do
-    while IFS=$'\t' read -r key expected; do
-      [[ "$(pinned_ge_state_value "$state_file_to_check" "$key")" == "$expected" ]] \
-        || pinned_ge_fail "artifact legacy DXVK provenance differs for $key"
-    done < <(pinned_ge_dxvk_legacy_records \
-      "$(pinned_ge_state_value "$PREPARED_STATE" dxvk_legacy_source_sha256)")
-  done
-fi
 if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
   pinned_ge_require_ffmpeg_playback_state "$INVOCATION"
   pinned_ge_require_ffmpeg_playback_state "$PREPARED_STATE"
-  for key in \
-      ffmpeg_security_fix_commits \
-      ffmpeg_security_series_sha256 \
-      ffmpeg_security_series_digest \
-      ffmpeg_security_patch_audit_sha256 \
-      ffmpeg_source_audit_sha256 \
-      ffmpeg_repo_state_sha256 \
-      ffmpeg_security_magicyuv_blob \
-      ffmpeg_security_tls_version_blob \
-      ffmpeg_crypto_build_origin \
-      ffmpeg_crypto_build_patch_sha256 \
-      ffmpeg_crypto_build_series_sha256 \
-      ffmpeg_crypto_build_series_digest \
-      ffmpeg_crypto_build_audit_sha256 \
-      ffmpeg_crypto_build_makefile_blob; do
-    [[ "$(pinned_ge_state_value "$INVOCATION" "$key")" \
-        == "$(pinned_ge_state_value "$PREPARED_STATE" "$key")" ]] \
-      || pinned_ge_fail "artifact invocation FFmpeg provenance differs for $key"
-  done
+  pinned_ge_require_matching_ffmpeg_state "$INVOCATION" "$PREPARED_STATE"
 fi
 for key in \
     ge_pre_rtsp_diff_check_status \
@@ -286,7 +256,7 @@ python3 "$ROOT_DIR/scripts/verify-artifact-archive.py" \
     "redist archive headers or payload differ from the verified game-test tree"
 
 for path in \
-  compatibilitytool.vdf version proton filelock.py LICENSE RTSP-GE-BUILD.txt \
+  compatibilitytool.vdf version proton filelock.py LICENSE RTSP-GE-BUILD.txt RTSP-GE-FILES.tsv \
   files/bin/wine files/bin/wineserver \
   files/lib/wine/i386-unix/winedmo.so \
   files/lib/wine/x86_64-unix/winedmo.so \
@@ -330,6 +300,9 @@ read -r version_timestamp version_name version_extra <"$version_file" || true
 # rules. Upstream llvm-mingw retains its public CI root; one hash-bound Xalia
 # dependency retains its exact public CI PDB path. Proton's template prefix
 # legitimately names the generic Windows profiles steamuser and Public.
+# Since GE-Proton11-16 it also names the generic profile Default in the
+# .Default hive's Shell Folders; Default is allowed in exactly that one file,
+# files/share/default_pfx/userdef.reg, and is a violation everywhere else.
 # No other home path is allowlisted, and no payload file is skipped.
 # The archive helper has already proved its complete node inventory, modes,
 # link targets, and regular-file bytes identical to this directory, so this
@@ -445,6 +418,10 @@ XALIA_SUPERPOWER_FILE = "files/share/xalia/Superpower.dll"
 XALIA_SUPERPOWER_SHA256 = "2637bcd7f165e1e88e139672e023d264638bb4555627e373429ca47b99ee467e"
 XALIA_SUPERPOWER_PDB = b"/home/runner/work/superpower/superpower/src/Superpower/obj/Release/netstandard2.0/Superpower.pdb"
 WINDOWS_PROFILE_ALLOWLIST = {b"public", b"steamuser"}
+# Path-bound: the generic profile Default only in this exact relative path
+# (its bytes and the UTF-16 views of its bytes), nowhere else.
+DEFAULT_PROFILE_FILE = "files/share/default_pfx/userdef.reg"
+DEFAULT_PROFILE = b"default"
 PATH_CONTINUATION = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+%/-\\"
 )
@@ -469,6 +446,7 @@ privacy_violations = set()
 scan_errors = []
 allowed_llvm_occurrences = 0
 allowed_xalia_occurrences = 0
+allowed_default_profile_occurrences = 0
 
 
 def has_absolute_boundary(view, start):
@@ -498,6 +476,7 @@ def add_violation(rel, kind, match, encoding):
 
 def scan_view(view, rel, encoding, allow_xalia=False):
     global allowed_llvm_occurrences, allowed_xalia_occurrences
+    global allowed_default_profile_occurrences
     if home_pattern is not None:
         for match in home_pattern.finditer(view):
             if not has_absolute_boundary(view, match.start()):
@@ -523,7 +502,11 @@ def scan_view(view, rel, encoding, allow_xalia=False):
     for match in WINDOWS_PATH.finditer(view):
         if not has_absolute_boundary(view, match.start()):
             continue
-        if match.group("windows_user").lower() in WINDOWS_PROFILE_ALLOWLIST:
+        windows_user = match.group("windows_user").lower()
+        if windows_user in WINDOWS_PROFILE_ALLOWLIST:
+            continue
+        if windows_user == DEFAULT_PROFILE and rel == DEFAULT_PROFILE_FILE:
+            allowed_default_profile_occurrences += 1
             continue
         add_violation(rel, "absolute Windows user profile", match.group(0), encoding)
 
@@ -561,7 +544,8 @@ if privacy_violations:
 print(
     f"Scanned {len(regular_files)} regular files without ignore rules "
     f"({allowed_llvm_occurrences} allowed LLVM-MinGW paths, "
-    f"{allowed_xalia_occurrences} exact hash-bound Xalia PDB paths)"
+    f"{allowed_xalia_occurrences} exact hash-bound Xalia PDB paths, "
+    f"{allowed_default_profile_occurrences} path-bound Default profile paths)"
 )
 PY
 then
@@ -578,35 +562,9 @@ PY
 if [[ "$PIN_PROTON_LAUNCHER_POLICY" == upstream ]]; then
   pinned_ge_require_upstream_launcher "$SOURCE_DIR" "$TOOL_DIR/proton"
 else
-# Per-policy launcher token list (policy -> carried launcher patch).
+# Per-policy launcher token list (policy -> carried launcher patch). Only scoped-xrizer carries one since SE4-P16
+# commit C repealed the dual-DXVK policies (the policy table refuses them before this point).
 case "$PIN_PROTON_LAUNCHER_POLICY" in
-  dxvk-legacy)
-    launcher_policy_tokens=(
-      'DXVK_LEGACY_DEFAULT_APPIDS = ("438100",)'
-      'def dxvk_variant_dir(lib_dir, want_legacy):'
-      'return "wine/dxvk-legacy", True'
-      'def select_dxvk_variant(self):'
-      '"PROTON_DXVK_LEGACY" in self.env'
-      '"nodxvklegacy" in self.compat_config'
-      'self.check_environment("PROTON_DXVK_LEGACY", "dxvklegacy")'
-      'dxvk_variant_msg = "DXVK variant: "'
-      'g_proton.arch_pe_dir(dxvk_dir, False) + f + ".dll"'
-    )
-    ;;
-  dxvk-legacy-verified|dxvk-legacy-verified-ge14)
-    # (SE4-P13: -ge14 is the same chain with 0002's context refreshed, so the same tokens)
-    # 0003 reworks 0002's variant selection, so only the stable selection surface is listed here
-    # (the env/token names, the one log line, and 0003's complete-set marker); the artifact
-    # launcher is also compared byte for byte with the prepared (0002 + 0003) launcher below.
-    launcher_policy_tokens=(
-      'DXVK_LEGACY_DEFAULT_APPIDS = ("438100",)'
-      '"PROTON_DXVK_LEGACY" in self.env'
-      '"nodxvklegacy" in self.compat_config'
-      'self.check_environment("PROTON_DXVK_LEGACY", "dxvklegacy")'
-      'dxvk_variant_msg = "DXVK variant: "'
-      'legacy-incomplete'
-    )
-    ;;
   *)
     launcher_policy_tokens=(
       'self.env.get("PROTON_XR_MODE", "auto").strip().lower()'
@@ -621,59 +579,18 @@ for launcher_policy in "${launcher_policy_tokens[@]}"; do
   rg -Fq "$launcher_policy" "$TOOL_DIR/proton" \
     || pinned_ge_fail "artifact launcher omits the $PIN_PROTON_LAUNCHER_POLICY policy: $launcher_policy"
 done
-if [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
-    || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 ]]; then
-  # The artifact launcher is the prepared (patched) source launcher, byte for byte.
-  [[ "$(pinned_ge_git -C "$SOURCE_DIR" hash-object -- "$TOOL_DIR/proton")" \
-      == "$(pinned_ge_git -C "$SOURCE_DIR" hash-object -- "$SOURCE_DIR/proton")" ]] \
-    || pinned_ge_fail "artifact launcher differs from the prepared dxvk-legacy launcher"
-fi
 fi
 
-if pinned_ge_dxvk_legacy_enabled; then
-  # Dual DXVK payload (acceptance tests T0a/T0b): a complete legacy directory beside
-  # the primary DXVK, carrying the legacy identity and no GE-patched-tree tag.
-  legacy_dxvk_dir="$TOOL_DIR/files/lib/wine/dxvk-legacy"
-  primary_dxvk_dir="$TOOL_DIR/files/lib/wine/dxvk"
-  legacy_version_expected=" $PIN_DXVK_LEGACY_COMMIT dxvk (${PIN_DXVK_LEGACY_VERSION_TAG%-g*}-g${PIN_DXVK_LEGACY_COMMIT:0:8})"
-  [[ -f "$legacy_dxvk_dir/version" && ! -L "$legacy_dxvk_dir/version" \
-      && "$(cat "$legacy_dxvk_dir/version")" == "$legacy_version_expected" \
-      && "$(wc -l <"$legacy_dxvk_dir/version")" == 1 ]] \
-    || pinned_ge_fail "legacy DXVK version file does not carry the pinned identity"
-  primary_version_text="$(cat "$primary_dxvk_dir/version")"
-  primary_tag="${primary_version_text##*\(}"
-  primary_tag="${primary_tag%\)}"
-  [[ "$primary_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+$ \
-      && "$primary_tag" != "${PIN_DXVK_LEGACY_VERSION_TAG%-g*}"* ]] \
-    || pinned_ge_fail "primary DXVK version file is not a distinct DXVK build: $primary_tag"
-  for arch in i386 x86_64; do
-    for dll in d3d8 d3d9 d3d10core d3d11 dxgi openvr_api_dxvk; do
-      [[ -f "$legacy_dxvk_dir/$arch-windows/$dll.dll" && ! -L "$legacy_dxvk_dir/$arch-windows/$dll.dll" \
-          && -f "$primary_dxvk_dir/$arch-windows/$dll.dll" ]] \
-        || pinned_ge_fail "dual DXVK payload is incomplete: $arch-windows/$dll.dll"
-    done
-    # openvr_api_dxvk.dll is Valve's prebuilt copy: equal in both directories.
-    [[ "$(pinned_ge_sha256 "$legacy_dxvk_dir/$arch-windows/openvr_api_dxvk.dll")" \
-        == "$(pinned_ge_sha256 "$primary_dxvk_dir/$arch-windows/openvr_api_dxvk.dll")" ]] \
-      || pinned_ge_fail "legacy and primary openvr_api_dxvk.dll differ ($arch)"
-    # The built DLLs differ, and carry their own identity strings.
-    [[ "$(pinned_ge_sha256 "$legacy_dxvk_dir/$arch-windows/d3d11.dll")" \
-        != "$(pinned_ge_sha256 "$primary_dxvk_dir/$arch-windows/d3d11.dll")" ]] \
-      || pinned_ge_fail "legacy and primary d3d11.dll are identical ($arch)"
-    for dll in d3d11 dxgi; do
-      python3 -I - "$legacy_dxvk_dir/$arch-windows/$dll.dll" "$PIN_DXVK_LEGACY_VERSION_TAG" \
-          "$primary_dxvk_dir/$arch-windows/$dll.dll" "$primary_tag" <<'PY' \
-        || pinned_ge_fail "legacy/primary DXVK identity strings are wrong in $arch-windows/$dll.dll"
-import sys
-legacy = open(sys.argv[1], "rb").read()
-primary = open(sys.argv[3], "rb").read()
-if sys.argv[2].encode() not in legacy or b"GE-Proton" in legacy:
-    raise SystemExit("legacy DLL lacks the legacy version tag or carries a GE-Proton tag")
-if sys.argv[4].encode() not in primary or sys.argv[2].encode() in primary:
-    raise SystemExit("primary DLL lacks its own version tag or carries the legacy one")
-PY
-    done
-  done
+# Single DXVK (SE4-P16 commit C, the dual-DXVK repeal): (1) one DXVK set, files/lib/wine/dxvk/, equal to stock
+# GE-Proton11-16's under the DXVK equality ruling (PE build stamps masked, everything else byte-identical); (2) no
+# dxvk-legacy path anywhere in the artifact; (3) the launcher byte-identical to stock's and free of the legacy tokens.
+# The build has no stock tree, so the stock reference is bound in the pin (PIN_STOCK_*); without it this fails closed.
+pinned_ge_require_stock_dxvk_reference
+if ! single_dxvk_report="$(python3 -I "$ROOT_DIR/scripts/verify-single-dxvk.py" --tool-dir "$TOOL_DIR" \
+    --stock-proton-sha256 "$PIN_STOCK_PROTON_SHA256" --stock-dxvk-commit "$PIN_STOCK_DXVK_COMMIT" \
+    --stock-dxvk-files "$PIN_STOCK_DXVK_FILES" 2>&1)"; then
+  printf '%s\n' "$single_dxvk_report" >&2
+  pinned_ge_fail "artifact is not $PIN_SOURCE_VERSION's single DXVK and launcher"
 fi
 
 internal_pattern="\"$PIN_BUILD_NAME\" // Internal name of this tool"
@@ -686,6 +603,8 @@ display_count="$(rg -F -c "$display_pattern" \
   || pinned_ge_fail "compatibilitytool.vdf does not identify the pinned build exactly once"
 provenance="$TOOL_DIR/RTSP-GE-BUILD.txt"
 provenance_lines=(
+    "Pin: $PIN_ID" \
+    "Pin file SHA-256: $(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" \
     "Build name: $PIN_BUILD_NAME" \
     "Snapshot kind: $PIN_KIND" \
     "GE source: $PIN_SOURCE_URL" \
@@ -696,6 +615,8 @@ provenance_lines=(
     "FFmpeg commit: $PIN_FFMPEG_COMMIT" \
     "SteamRT image ID: $PIN_STEAMRT_IMAGE_ID" \
     "Wine patch-series SHA-256: $(pinned_ge_state_value "$PREPARED_STATE" patch_series_digest)" \
+    "Prepared source-state SHA-256: $(pinned_ge_state_value "$PREPARED_STATE" root_repo_state_sha256)" \
+    "Wine patched source-state SHA-256: $(pinned_ge_state_value "$PREPARED_STATE" wine_repo_state_sha256)" \
     "Proton launcher patch SHA-256: $(pinned_ge_launcher_patch_sha256)" \
     "Package release: 0 (local game-test artifact)" \
     "Project GStreamer payload: none"
@@ -709,10 +630,19 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
       "$PREPARED_STATE" ffmpeg_security_patch_audit_sha256)"
     "FFmpeg patched source-state SHA-256: $(pinned_ge_state_value \
       "$PREPARED_STATE" ffmpeg_repo_state_sha256)"
+  )
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    provenance_lines+=("FFmpeg crypto build module: absent (GE Makefile.in enables the crypto protocol)")
+    if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+      provenance_lines+=("FFmpeg protocols added by GE Makefile.in: $PIN_FFMPEG_GE_EXTRA_PROTOCOLS")
+    fi
+  else
+    provenance_lines+=(
     "FFmpeg crypto-build patch SHA-256: $PIN_FFMPEG_CRYPTO_BUILD_PATCH_SHA256"
     "FFmpeg crypto-build audit SHA-256: $(pinned_ge_state_value \
       "$PREPARED_STATE" ffmpeg_crypto_build_audit_sha256)"
-  )
+    )
+  fi
 fi
 if [[ -n "${PIN_FFMPEG_RTSPS_PATCH_SHA256:-}" ]]; then
   provenance_lines+=("FFmpeg secure-RTSP companion SHA-256: $PIN_FFMPEG_RTSPS_PATCH_SHA256")
@@ -738,12 +668,8 @@ fi
 if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
   provenance_lines+=("FFmpeg exports companion SHA-256: $PIN_FFMPEG_EXPORTS_PATCH_SHA256")
 fi
-if pinned_ge_dxvk_legacy_enabled; then
-  provenance_lines+=(
-    "DXVK legacy commit: $PIN_DXVK_LEGACY_COMMIT"
-    "DXVK legacy source SHA-256: $(pinned_ge_state_value "$PREPARED_STATE" dxvk_legacy_source_sha256)"
-    "DXVK legacy build-module SHA-256: $PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256"
-  )
+if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+  provenance_lines+=("FFmpeg HLS and RTMP companion SHA-256: $PIN_FFMPEG_HLS_RTMP_PATCH_SHA256")
 fi
 if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
   provenance_lines+=("GE patches skipped by the pin (path:SHA-256): $PIN_GE_SKIP_PATCHES")
@@ -764,14 +690,18 @@ for provenance_line in "${provenance_lines[@]}"; do
   rg -Fqx "$provenance_line" "$provenance" \
     || pinned_ge_fail "artifact provenance omits: $provenance_line"
 done
+python3 -I "$ROOT_DIR/scripts/check-package-identity.py" "$TOOL_DIR" --pin "$PINNED_GE_CONFIG_PATH" \
+  --series "$PATCH_SERIES" --state "$STATE_DIR" \
+  || pinned_ge_fail "artifact is not the package its pin and state directory describe"
 
 # Commit 3: the AVOption names read from the pinned exports companion's own text (no list, no count). Each AV_OPT_TYPE_ token it
 # adds must resolve to one quoted name, else it is refused by its field; every added { "name", counts too, whatever its type is
 # spelled as. Not seen, and not refused: an added entry with neither (for example one written wholly as a macro call), and an
 # option the companion no longer adds.
+# With a patch file as the argument, that companion's names are read instead.
 exports_companion_option_names() {
-  local companion
-  companion="$(pinned_ge_ffmpeg_exports_patch)" || return 1
+  local companion="${1:-}"
+  [[ -n "$companion" ]] || companion="$(pinned_ge_ffmpeg_exports_patch)" || return 1
   python3 -I - "$companion" <<'PY'
 import re
 import sys
@@ -843,6 +773,24 @@ for arch in i386-linux-gnu x86_64-linux-gnu; do
     [[ "$exports_libs" -ge 1 ]] \
       || pinned_ge_fail "no regular libavformat file to check for the exports options ($arch)"
   fi
+  # WineDMO sets options of the HLS and RTMP companion by name and goes on without them when the library has none, so a
+  # stale library would drop them silently.
+  if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+    hls_rtmp_patch="$(pinned_ge_ffmpeg_hls_rtmp_patch)"
+    hls_rtmp_names="$(exports_companion_option_names "$hls_rtmp_patch")" \
+      || pinned_ge_fail "cannot read the full option set of the pinned HLS and RTMP companion"
+    mapfile -t hls_rtmp_options <<<"$hls_rtmp_names"
+    hls_rtmp_libs=0
+    while IFS= read -r hls_rtmp_lib; do
+      for hls_rtmp_option in "${hls_rtmp_options[@]}"; do
+        rg -aqF "$hls_rtmp_option" "$hls_rtmp_lib" \
+          || pinned_ge_fail "packaged libavformat lacks the HLS and RTMP companion's option $hls_rtmp_option ($arch): ${hls_rtmp_lib##*/}"
+      done
+      hls_rtmp_libs=$((hls_rtmp_libs + 1))
+    done < <(find "$TOOL_DIR/files/lib/$arch" -maxdepth 1 -type f -name 'libavformat.so*' -print | LC_ALL=C sort)
+    [[ "$hls_rtmp_libs" -ge 1 ]] \
+      || pinned_ge_fail "no regular libavformat file to check for the HLS and RTMP options ($arch)"
+  fi
 done
 
 gstreamer_payload="$({
@@ -876,18 +824,23 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
     --require-security-series >/dev/null
 fi
 
-if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
-  source_audit="$("$ROOT_DIR/scripts/audit-patched-wine.sh" \
-    --require-alpha-series --require-a311-series --require-a312-series \
-    --series "$PATCH_SERIES" \
-    --wine-tree "$SOURCE_DIR/wine")"
-else
-  legacy_source_audit="$STATE_DIR/wine-source-audit.tsv"
-  [[ -f "$legacy_source_audit" && ! -L "$legacy_source_audit" \
-      && "$(pinned_ge_sha256 "$legacy_source_audit")" \
-        == "$(pinned_ge_state_value "$PREPARED_STATE" source_audit_sha256)" ]] \
-    || pinned_ge_fail "legacy Wine source audit differs from prepared A3 state"
-  source_audit="$(cat "$legacy_source_audit")"
+# The Wine tree is audited once, at prepare. Its state digest (wine_repo_state_sha256) was checked against the prepared state above,
+# so the facts below are read from the audit recorded then, bound by its prepared-state sha256.
+recorded_source_audit="$STATE_DIR/wine-source-audit.tsv"
+[[ -f "$recorded_source_audit" && ! -L "$recorded_source_audit" \
+    && "$(pinned_ge_sha256 "$recorded_source_audit")" \
+      == "$(pinned_ge_state_value "$PREPARED_STATE" source_audit_sha256)" ]] \
+  || pinned_ge_fail "recorded Wine source audit differs from the prepared state"
+source_audit="$(cat "$recorded_source_audit")"
+# A series with an exact file list (scripts/audit-patched-wine.sh) has that list in the place of eight source checks; their facts
+# must then say file_list, and only for such a series.
+wine_file_list=0
+if grep -q '^ge-proton11-19-se4-p20/' "$PATCH_SERIES"; then
+  wine_file_list=1
+  grep -Fxq $'wine_file_list_audit\tpassed' <<<"$source_audit" \
+    || pinned_ge_fail "patched-source audit did not compare the exact Wine file list"
+elif grep -q $'\tfile_list$' <<<"$source_audit"; then
+  pinned_ge_fail "patched-source audit names a file list for a series without one"
 fi
 for fact in \
   $'direct_hls_url\tyes' \
@@ -930,8 +883,6 @@ for fact in \
   $'wow64_destroy_uses_destroy_params\tyes' \
   $'sar_state_preserving_flush\tyes' \
   $'alpha_series_audit\tpassed' \
-  $'sar_flush_control_model\tpassed' \
-  $'clock_start_control_model\tpassed' \
   $'clock_start_source_audit\tpassed' \
   $'a36_series_audit\tpassed' \
   $'a37_series_audit\tpassed' \
@@ -944,9 +895,16 @@ for fact in \
   $'a310_series_audit\tpassed' \
   $'a311_series_audit\tpassed' \
   $'a312_series_audit\tpassed' \
-  $'network_terminal_error_model\tpassed' \
   $'network_terminal_error_source_audit\tpassed' \
   $'structural_audit\tpassed'; do
+  if [[ "$wine_file_list" == 1 ]]; then
+    case "${fact%%$'\t'*}" in
+      async_http_and_vod_seek_repairs|failed_seek_terminal_state|sample_lifecycle_repairs|source_load_generation_repairs \
+        |media_engine_destructor_shutdown_order|source_replacement_lifecycle_source_audit|a310_series_audit \
+        |network_terminal_error_source_audit)
+        fact="${fact%%$'\t'*}"$'\tfile_list' ;;
+    esac
+  fi
   grep -Fxq -- "$fact" <<<"$source_audit" \
     || pinned_ge_fail "patched-source audit fact is absent: $fact"
 done
@@ -1008,6 +966,7 @@ printf 'GE diff-check baseline:             byte-identical\n'
 printf 'WineGStreamer external references:  0\n'
 printf 'Artifact home-path privacy scan:    passed\n'
 printf 'Artifact links/types/permissions:   passed\n'
+printf 'Single DXVK (stock %s): passed\n' "$PIN_SOURCE_VERSION"
 printf 'PACKAGE_RELEASE:                   0\n'
 printf 'Steam/runtime test:                not run\n'
 printf 'Publication:                       not performed\n'

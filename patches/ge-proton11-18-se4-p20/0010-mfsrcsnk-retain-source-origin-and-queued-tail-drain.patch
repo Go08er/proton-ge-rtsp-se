@@ -1,0 +1,96 @@
+Subject: [SE4-P13] mfsrcsnk retain source origin and queued tail drain
+
+Residual against GE-Proton11-9 after ge-video-rework.
+Source-reviewed only: not compiler or runtime qualification.
+Prior P19b2 patch ownership (some behavior is now upstream):
+  ge-proton11-7-se2-p19b/0071-mfreadwrite-map-source-origin-metadata.patch
+  ge-proton11-7-se2-p19b/0075-mfsrcsnk-drain-queued-tail-before-eos.patch
+
+
+[SE4-P13] Rebased onto GE-Proton11-14. GE's ge-video-rework 0132
+("mfsrcsnk: Deliver queued samples before end of stream") restores the
+list_empty(&stream->samples) test in media_source_send_eos() that this
+patch also added; that hunk is dropped. The rest is unchanged: the
+presentation origin; no new reads after the demuxer's end of stream
+when the source resumes; the end of stream sent after such a resume;
+and a sample request made while paused after the demuxer's end of
+stream, which is queued instead of being answered with nothing. GE 0111
+("mfsrcsnk: Demux without holding the source lock") changes the same
+functions elsewhere; only hunk positions moved.
+---
+diff --git a/dlls/mfsrcsnk/media_source.c b/dlls/mfsrcsnk/media_source.c
+--- a/dlls/mfsrcsnk/media_source.c
++++ b/dlls/mfsrcsnk/media_source.c
+@@ -23,6 +23,9 @@
+ #include "wine/list.h"
+ #include "wine/debug.h"
+ #include "wine/winedmo.h"
++
++#include "initguid.h"
++#include "wine/mforigin.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
+ 
+@@ -330,6 +333,7 @@
+ 
+     struct winedmo_demuxer winedmo_demuxer;
+     struct winedmo_stream winedmo_stream;
++    struct wine_mf_presentation_origin origin;
+     UINT64 file_size;
+     UINT64 position;
+     INT64 duration;
+@@ -471,6 +475,8 @@
+     IUnknown_Release(op);
+ }
+ 
++static HRESULT media_source_send_eos(struct media_source *source, struct media_stream *stream);
++
+ static void media_stream_start(struct media_stream *stream, UINT index, const PROPVARIANT *position)
+ {
+     struct media_source *source = media_source_from_IMFMediaSource(stream->source);
+@@ -506,7 +512,7 @@
+         }
+ 
+         token_count = list_count(&stream->tokens);
+-        while (source->pending_reads < token_count)
++        while (!source->demux_eos && source->pending_reads < token_count)
+             queue_media_source_read(source);
+     }
+ }
+@@ -587,6 +593,9 @@
+     source->state = SOURCE_RUNNING;
+ 
+     queue_media_event_value(source->queue, seeking ? MESourceSeeked : MESourceStarted, position);
++    if (source->demux_eos)
++        for (i = 0; i < source->stream_count; i++)
++            media_source_send_eos(source, source->streams[i]);
+     return hr;
+ }
+ 
+@@ -1028,7 +1037,7 @@
+         return S_OK;
+     }
+ 
+-    if (source->demux_eos)
++    if (source->demux_eos && list_empty(&stream->samples))
+     {
+         media_source_send_eos(source, stream);
+         return S_OK;
+@@ -1525,6 +1534,9 @@
+             WARN("Failed to set presentation descriptor MF_PD_TOTAL_FILE_SIZE, hr %#lx\n", hr);
+         if (FAILED(hr = IMFPresentationDescriptor_SetUINT64(*descriptor, &MF_PD_DURATION, source->duration)))
+             WARN("Failed to set presentation descriptor MF_PD_DURATION, hr %#lx\n", hr);
++        if (FAILED(hr = IMFPresentationDescriptor_SetBlob(*descriptor, &MF_WINE_PD_PRESENTATION_ORIGIN,
++                (const BYTE *)&source->origin, sizeof(source->origin))))
++            WARN("Failed to set presentation origin, hr %#lx\n", hr);
+ 
+         for (i = 0; i < source->stream_count; ++i)
+         {
+@@ -2066,6 +2078,7 @@
+         hr = HRESULT_FROM_NT(status);
+         goto done;
+     }
++    winedmo_demuxer_get_origin(source->winedmo_demuxer, &source->origin);
+ 
+     if (!(source->stream_map = calloc(stream_count, sizeof(*source->stream_map)))
+             || !(source->streams = calloc(stream_count, sizeof(*source->streams))))

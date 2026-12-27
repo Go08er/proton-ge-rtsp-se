@@ -1,12 +1,13 @@
 # Notices
 
 This is an unofficial experimental derivative of GE-Proton, Wine and Proton.
-It is not endorsed by Valve, GloriousEggroll, VRChat, OpenAI or Anthropic.
+It is not endorsed by Valve, GloriousEggroll, VRChat, OpenAI, Google or Anthropic.
 
-Patchset development is attributed to GPT-6 Astra under human-maintainer
-direction. That attribution does not replace the authorship of upstream or
-retained contributed code. Original patch headers and license notices are
-preserved. AI attribution is not a warranty or a security review.
+Patchset development is attributed to GPT-6.3 Astra, Gemini Neon, and Claude
+Opus 5.5 and 5.6 under human-maintainer direction. That attribution does not
+replace the authorship of upstream or retained contributed code. Original
+patch headers and license notices are preserved. AI attribution is not a
+warranty or a security review.
 
 Wine and WineDMO changes retain the Wine LGPL-2.1-or-later licensing boundary.
 The project-authored Wine patch contributions are granted under the GNU

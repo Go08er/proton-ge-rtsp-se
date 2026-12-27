@@ -1,0 +1,238 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] rtworkq: close a work queue's pool off its own worker
+
+When the last lock of a private work queue with its own thread pool
+is released, unlock_user_queue() shuts the queue down at once, and
+CloseThreadpoolCleanupGroupMembers() waits for the pool's callbacks.
+If that release comes from a work item running on that same pool,
+the wait includes the callback doing the release, so the worker never
+returns. In the usual teardown of a source reader the application is
+not blocked, but the worker, the pool and whatever the work item still
+holds are never freed.
+
+A source reader of Windows Media audio and video uses such a queue,
+the shared multithreaded one. A work item of the reader holds a
+reference to it until the item is released, so that release can be
+the reader's last: when the application releases the reader inside
+one of its callbacks, or when a callback is still running as the
+application closes it. When that release also drops the queue's last
+lock, the close leaks.
+
+Record the pool that runs each standard work item and mark it on the
+worker thread while the item runs. When the last unlock of a queue
+comes from a worker of that queue's own pool, close the queue from
+the process's default thread pool instead, which waits for the
+worker's callback to return. The close callback keeps this library
+loaded until it has returned.
+
+The close is not handed off, and the queue is shut down at once as
+before, when a serial queue was ever made on the queue, when the
+worker's mark can't be set, or when the close callback can't be
+submitted. A serial queue's work can still use the serial queue after
+the application's Invoke() returns, while its reply result is released
+or the serial queue finishes with the item, and the serial queue may
+already be freed by then. A serial queue's own release of its target
+is never handed off either. When one of these shuts the queue down on
+its own worker, that worker still never returns, as before.
+
+---
+diff --git a/dlls/rtworkq/queue.c b/dlls/rtworkq/queue.c
+--- a/dlls/rtworkq/queue.c
++++ b/dlls/rtworkq/queue.c
+@@ -56,6 +56,44 @@
+ static struct queue_handle *next_unused_user_queue = user_queues;
+ static WORD queue_generation;
+ static DWORD shared_mt_queue;
++
++/* While a work item runs, the pool running it. A queue whose last unlock comes from one of its own pool's
++ * workers can't close that pool there: closing waits for the very callback that is closing it. */
++static DWORD worker_pool_tls = TLS_OUT_OF_INDEXES;
++static INIT_ONCE worker_pool_tls_once = INIT_ONCE_STATIC_INIT;
++
++static BOOL WINAPI alloc_worker_pool_tls(INIT_ONCE *once, void *param, void **context)
++{
++    worker_pool_tls = TlsAlloc();
++    return TRUE;
++}
++
++static DWORD get_worker_pool_tls(void)
++{
++    InitOnceExecuteOnce(&worker_pool_tls_once, alloc_worker_pool_tls, NULL, NULL);
++    return worker_pool_tls;
++}
++
++static void *mark_worker_pool(TP_POOL *pool)
++{
++    DWORD tls = get_worker_pool_tls();
++    void *previous;
++
++    if (tls == TLS_OUT_OF_INDEXES)
++        return NULL;
++    previous = TlsGetValue(tls);
++    TlsSetValue(tls, pool);
++    return previous;
++}
++
++static void restore_worker_pool(void *previous)
++{
++    DWORD tls = get_worker_pool_tls();
++
++    if (tls != TLS_OUT_OF_INDEXES)
++        TlsSetValue(tls, previous);
++}
++
+ static BOOL system_queues_closing;
+ static CONDITION_VARIABLE system_queues_closed = CONDITION_VARIABLE_INIT;
+ 
+@@ -151,6 +189,7 @@
+     DWORD flags;
+     PTP_SIMPLE_CALLBACK finalization_callback;
+     enum work_item_type type;
++    TP_POOL *pool; /* the pool that runs the work, for standard work items */
+     union
+     {
+         TP_WORK *work_object;
+@@ -197,6 +236,8 @@
+     CRITICAL_SECTION cs;
+     struct list pending_items;
+     DWORD id;
++    HMODULE module; /* held by a close handed off to the default pool */
++    BOOL serial_target; /* a serial queue was made on this queue */
+     /* Data used for serial queues only. */
+     PTP_SIMPLE_CALLBACK finalization_callback;
+     DWORD target_queue;
+@@ -204,6 +245,31 @@
+ 
+ static void shutdown_queue(struct queue *queue);
+ 
++static void CALLBACK shutdown_user_queue_callback(TP_CALLBACK_INSTANCE *instance, void *context)
++{
++    struct queue *queue = context;
++    HMODULE module = queue->module;
++
++    shutdown_queue(queue);
++    free(queue);
++
++    /* Drop the module reference taken when this callback was submitted, once it has returned. */
++    FreeLibraryWhenCallbackReturns(instance, module);
++}
++
++/* Close the queue from the default pool, keeping this module loaded until the callback has returned. */
++static BOOL submit_user_queue_shutdown(struct queue *queue)
++{
++    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (const WCHAR *)shutdown_user_queue_callback,
++            &queue->module))
++        return FALSE;
++    if (TrySubmitThreadpoolCallback(shutdown_user_queue_callback, queue, NULL))
++        return TRUE;
++    FreeLibrary(queue->module);
++    queue->module = NULL;
++    return FALSE;
++}
++
+ static HRESULT lock_user_queue(DWORD queue)
+ {
+     HRESULT hr = RTWQ_E_INVALID_WORKQUEUE;
+@@ -223,7 +289,25 @@
+     return hr;
+ }
+ 
+-static HRESULT unlock_user_queue(DWORD queue)
++/* Never hand off the close of a serial queue's target, see release_user_queue(). */
++static void mark_serial_target(DWORD queue)
++{
++    struct queue_handle *entry;
++    struct queue *target;
++
++    if (!(queue & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK))
++        return;
++
++    EnterCriticalSection(&queues_section);
++    if ((entry = get_queue_obj(queue)))
++    {
++        target = entry->obj;
++        target->serial_target = TRUE;
++    }
++    LeaveCriticalSection(&queues_section);
++}
++
++static HRESULT release_user_queue(DWORD queue, BOOL hand_off)
+ {
+     HRESULT hr = RTWQ_E_INVALID_WORKQUEUE;
+     struct queue *queue_obj = NULL;
+@@ -249,6 +333,19 @@
+ 
+     if (queue_obj)
+     {
++        DWORD tls = get_worker_pool_tls();
++
++        /* On one of this queue's own workers, close it from the default pool instead; that waits for
++         * this callback to return. Not for the target of a serial queue: once the callback returns,
++         * the serial queue's work still uses that serial queue, which may already be freed. */
++        if (hand_off && queue_obj->pool && !queue_obj->serial_target && tls != TLS_OUT_OF_INDEXES
++                && TlsGetValue(tls) == queue_obj->pool && submit_user_queue_shutdown(queue_obj))
++        {
++            TRACE("Closing queue %#lx from the default pool.\n", queue);
++            return hr;
++        }
++
++        TRACE("Closing queue %#lx.\n", queue);
+         shutdown_queue(queue_obj);
+         free(queue_obj);
+     }
+@@ -256,6 +353,11 @@
+     return hr;
+ }
+ 
++static HRESULT unlock_user_queue(DWORD queue)
++{
++    return release_user_queue(queue, TRUE);
++}
++
+ static struct queue *queue_impl_from_IRtwqAsyncCallback(IRtwqAsyncCallback *iface)
+ {
+     return CONTAINING_RECORD(iface, struct queue, IRtwqAsyncCallback_iface);
+@@ -390,6 +492,7 @@
+ {
+     struct work_item *item = context;
+     RTWQASYNCRESULT *result = (RTWQASYNCRESULT *)item->result;
++    void *previous = mark_worker_pool(item->pool);
+ 
+     TRACE("result object %p.\n", result);
+ 
+@@ -400,6 +503,8 @@
+     IRtwqAsyncCallback_Invoke(result->pCallback, item->reply_result ? item->reply_result : item->result);
+ 
+     IUnknown_Release(&item->IUnknown_iface);
++
++    restore_worker_pool(previous);
+ }
+ 
+ static void pool_queue_submit(struct queue *queue, struct work_item *item)
+@@ -420,6 +525,7 @@
+        we need finalization callback. */
+     if (item->finalization_callback)
+         IUnknown_AddRef(&item->IUnknown_iface);
++    item->pool = queue->pool;
+     item->u.work_object = CreateThreadpoolWork(standard_queue_worker, item, (TP_CALLBACK_ENVIRON *)&env);
+     item->type = WORK_ITEM_WORK;
+     SubmitThreadpoolWork(item->u.work_object);
+@@ -472,6 +578,7 @@
+     queue->IRtwqAsyncCallback_iface.lpVtbl = &queue_serial_callback_vtbl;
+     queue->target_queue = desc->target_queue;
+     lock_user_queue(queue->target_queue);
++    mark_serial_target(queue->target_queue);
+     queue->finalization_callback = serial_queue_finalization_callback;
+ 
+     return S_OK;
+@@ -479,7 +586,9 @@
+ 
+ static BOOL serial_queue_shutdown(struct queue *queue)
+ {
+-    unlock_user_queue(queue->target_queue);
++    /* Never hand this close off: a work item of this serial queue may still be finishing on the
++     * target's worker, and its finalization uses this queue, which is freed once this returns. */
++    release_user_queue(queue->target_queue, FALSE);
+ 
+     return TRUE;
+ }

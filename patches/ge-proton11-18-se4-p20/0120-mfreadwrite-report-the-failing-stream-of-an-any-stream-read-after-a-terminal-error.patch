@@ -1,0 +1,124 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P19] mfreadwrite: report the failing stream of an ANY_STREAM read after a terminal error
+
+0116 ("mfreadwrite: report the stream index of a read after a terminal
+error") makes IMFSourceReader::ReadSample() write *actual_index once the
+reader has a terminal error. For MF_SOURCE_READER_ANY_STREAM it reports
+the stream that is behind (source_reader_get_stream_behind(): the first
+selected stream at an unreported end of stream, otherwise the one with
+the lowest delivered timestamp), or MF_SOURCE_READER_INVALID_STREAM_INDEX
+when the reader has flag_eos_for_all_streams. Neither has to be the stream
+whose request failed: with two selected streams of which stream 1 fails
+RequestSample(), an ANY_STREAM read after that failure reports stream 0.
+
+source_reader_request_sample() now records the stream whose failed
+RequestSample() sets the terminal error (only the first, as
+source_reader_set_terminal_error() keeps only the first status), and
+source_reader_get_terminal_read_index() reports that stream for an
+ANY_STREAM read. A terminal error that no stream request set (an MEError
+from the source, a failed start of the source) records no stream, and such
+a read is resolved as 0116 resolves it. Reads that name a stream, the
+returned status, the flags and the sample are unchanged.
+
+The mfreadwrite test gets a two-stream case after its "RequestSample
+failure." block: the test stream gains a per-stream fail_request flag,
+stream 1's requests fail, a read of stream 1 sets the terminal error, and
+an ANY_STREAM read must then return E_NOTIMPL with
+MF_SOURCE_READERF_ERROR and report index 1. Without the reader change it
+reports index 0.
+
+Rebased onto GE-Proton11-18, whose source_reader_request_sample() no
+longer has the stream drain branch, and the reworked "mfreadwrite retain
+reader error layout and origin contract": the hunk that records the
+failing stream only moved. The test hunks are unchanged.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -199,6 +199,7 @@
+     enum media_source_state source_state;
+     BOOL initial_start_pending;
+     HRESULT terminal_error;
++    struct media_stream *terminal_stream; /* the stream whose sample request set terminal_error, or NULL */
+     struct media_stream *streams;
+     struct list responses;
+     CRITICAL_SECTION cs;
+@@ -709,6 +710,8 @@
+             else
+             {
+                 WARN("Sample request failed, hr %#lx.\n", hr);
++                if (SUCCEEDED(reader->terminal_error))
++                    reader->terminal_stream = stream;
+                 source_reader_set_terminal_error(reader, hr);
+             }
+         }
+@@ -3779,6 +3782,10 @@
+ {
+     DWORD stream_index;
+ 
++    /* An ANY_STREAM read reports the stream whose sample request failed, when the terminal error came from one. */
++    if (index == MF_SOURCE_READER_ANY_STREAM && reader->terminal_stream)
++        return reader->terminal_stream->index;
++
+     if (index == MF_SOURCE_READER_ANY_STREAM && !reader->flag_eos_for_all_streams
+             && SUCCEEDED(source_reader_get_stream_behind(reader, &stream_index)))
+         index = stream_index;
+diff --git a/dlls/mfreadwrite/tests/mfplat.c b/dlls/mfreadwrite/tests/mfplat.c
+--- a/dlls/mfreadwrite/tests/mfplat.c
++++ b/dlls/mfreadwrite/tests/mfplat.c
+@@ -261,7 +261,7 @@
+     IMFMediaSource *source;
+     IMFStreamDescriptor *sd;
+     IMFMediaEventQueue *event_queue;
+-    BOOL is_new;
++    BOOL is_new, fail_request;
+     LONGLONG sample_duration, sample_time;
+ };
+ 
+@@ -364,7 +364,7 @@
+     IMFSample *sample;
+     HRESULT hr;
+ 
+-    if (fail_request_sample)
++    if (fail_request_sample || stream->fail_request)
+         return E_NOTIMPL;
+ 
+     hr = MFCreateSample(&sample);
+@@ -1603,6 +1603,36 @@
+ 
+     fail_request_sample = FALSE;
+ 
++    /* RequestSample failure of stream 1 of two: an ANY_STREAM read reports the stream that failed. */
++    source = create_test_source(audio_streams, 2);
++    ok(!!source, "Failed to create test source.\n");
++
++    test_source = impl_from_IMFMediaSource(source);
++    test_source->streams[1]->fail_request = TRUE;
++
++    hr = MFCreateSourceReaderFromMediaSource(source, NULL, &reader);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    hr = IMFSourceReader_SetStreamSelection(reader, 0, TRUE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    hr = IMFSourceReader_SetStreamSelection(reader, 1, TRUE);
++    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
++
++    hr = IMFSourceReader_ReadSample(reader, 1, 0, &actual_index, &stream_flags, &timestamp, &sample);
++    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
++
++    actual_index = ~0u;
++    stream_flags = 0;
++    hr = IMFSourceReader_ReadSample(reader, MF_SOURCE_READER_ANY_STREAM, 0, &actual_index, &stream_flags,
++            &timestamp, &sample);
++    ok(hr == E_NOTIMPL, "Unexpected hr %#lx.\n", hr);
++    ok(actual_index == 1, "Unexpected index %lu.\n", actual_index);
++    ok(stream_flags == MF_SOURCE_READERF_ERROR, "Unexpected flags %#lx.\n", stream_flags);
++
++    IMFSourceReader_Release(reader);
++    IMFMediaSource_Release(source);
++
+     /* MF_SOURCE_READER_ANY_STREAM with streams of different sample sizes */
+     source = create_test_source(audio_streams, 2);
+     ok(!!source, "Failed to create test source.\n");

@@ -5,3 +5,7 @@ release-manifests/** -text
 release-approvals/** -text
 *.sh text eol=lf
 *.py text eol=lf
+# These two hold the home-path patterns of the privacy check itself. The check skips scripts/ by name;
+# -diff makes its git grep -I skip these unchanged earlier copies too.
+compat/before-se4-p20/scripts/verify-preparation.sh -diff
+compat/before-se4-p20/scripts/verify-pinned-ge-artifact.sh -diff

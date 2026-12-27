@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(os.environ.get("GE119_DEMUXER_REVIEW", str(
-    ROOT / "patches/ge-proton11-9-se2-p20/0001-winedmo-retain-bounded-network-and-origin-contract.patch")))
+    ROOT / "patches/ge-proton11-18-se4-p20/0001-winedmo-retain-bounded-network-and-origin-contract.patch")))
 
 
 def expression(text, values):

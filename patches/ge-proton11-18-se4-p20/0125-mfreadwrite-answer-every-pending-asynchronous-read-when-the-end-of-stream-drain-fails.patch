@@ -1,0 +1,54 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: answer every pending asynchronous read when the end-of-stream drain fails
+
+When a stream ends, source_reader_end_stream() drains the transforms to
+answer the pending requests. If that drain fails, it queued one error
+response, for one request. The other requests of an asynchronous reader
+stayed counted with nothing left to answer them: OnReadSample() was not
+called for them, and a later asynchronous SetCurrentPosition() failed
+with MF_E_INVALIDREQUEST. A drain fails, for example, when a decoder
+cannot get an output sample because the application still holds the
+others of its pool, or when it rejects the last packet.
+
+On a failed drain, every pending request of an asynchronous reader now
+gets the error. A synchronous reader still gets one error response, as
+before, and drains again on its later reads.
+
+The loop that answers the pending requests with the end of the stream
+ignored the result of queuing each response. When queuing fails it now
+stops and returns the failure, which takes the error path above, where
+the loop also stops when queuing fails.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -1483,7 +1483,10 @@
+         if (source_reader_transforms_drained(stream))
+         {
+             while (stream->requests)
+-                source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
++            {
++                if (FAILED(hr = source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL)))
++                    break;
++            }
+             break;
+         }
+ 
+@@ -1513,8 +1516,14 @@
+     if (FAILED(hr = source_reader_drain_requests(reader, stream)))
+     {
+         WARN("Failed to drain pending samples, hr %#lx.\n", hr);
+-        if (stream->requests)
+-            source_reader_queue_response(reader, stream, hr, MF_SOURCE_READERF_ERROR, 0, NULL);
++        /* Nothing else answers an asynchronous request once the stream has ended: each one gets
++         * the error. A synchronous reader gets one, and its later reads drain again. */
++        while (stream->requests)
++        {
++            if (FAILED(source_reader_queue_response(reader, stream, hr, MF_SOURCE_READERF_ERROR, 0, NULL))
++                    || !reader->async_callback)
++                break;
++        }
+     }
+ 
+     /* Wake the synchronous reader loop to break on EOS in case nothing was drained. */

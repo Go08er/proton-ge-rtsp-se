@@ -43,18 +43,18 @@ pinned_ge_launcher_patch_record() {
   case "$PIN_PROTON_LAUNCHER_POLICY" in
     upstream) printf 'none\n' ;;
     scoped-xrizer) printf 'patches/proton/0001-launcher-add-scoped-xrizer-mode.patch\n' ;;
-    dxvk-legacy) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection.patch\n' ;;
-    # SE4-P8: two carried launcher patches, applied in this order (comma-separated record).
-    dxvk-legacy-verified) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection.patch,patches/proton/0003-launcher-verify-dxvk-legacy-set.patch\n' ;;
-    # SE4-P13 (D5): the same chain on GE-Proton11-14's launcher. 0002's context is refreshed for GE's d8vk lines; its added and
-    # removed lines are unchanged, and 0003 is the same file.
-    dxvk-legacy-verified-ge14) printf 'patches/proton/0002-launcher-add-dxvk-legacy-selection-ge14.patch,patches/proton/0003-launcher-verify-dxvk-legacy-set.patch\n' ;;
+    # SE4-P16 commit C repealed the dual-DXVK mode: SE4 ships GE-Proton11-16's single DXVK and GE's own launcher. The three
+    # dual-DXVK policies (SE4-P7's dxvk-legacy, SE4-P8's dxvk-legacy-verified, SE4-P13's dxvk-legacy-verified-ge14) still load in
+    # their historical pins, but the table resolves none of them, so no prepare, build or verify can select them. Their carried
+    # patches (patches/proton/0002*, 0003) stay in the tree as the historical pins' records.
+    dxvk-legacy|dxvk-legacy-verified|dxvk-legacy-verified-ge14)
+      pinned_ge_fail "launcher policy $PIN_PROTON_LAUNCHER_POLICY was repealed with the dual-DXVK mode (SE4-P16 commit C); SE4 uses GE-Proton11-16's DXVK and launcher" || return 1 ;;
     *) pinned_ge_fail "unsupported Proton launcher policy" || return 1 ;;
   esac
 }
 
-# True for the policies that ship the dual-DXVK payload (the PIN_DXVK_LEGACY_* keys).
-pinned_ge_policy_has_dxvk_legacy() {
+# True for the dual-DXVK policies repealed by SE4-P16 commit C; only historical pins name them.
+pinned_ge_policy_is_repealed_dxvk_legacy() {
   [[ "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified \
       || "$PIN_PROTON_LAUNCHER_POLICY" == dxvk-legacy-verified-ge14 ]]
 }
@@ -197,14 +197,22 @@ pinned_ge_load_config() {
     PIN_GE_PATCH_OVERLAP_MANIFEST
     PIN_GE_PATCH_OVERLAP_MANIFEST_SHA256
   )
+  # The repealed dual-DXVK mode's keys (SE4-P16 commit C). They stay in the namespace only so that historical pins still
+  # parse and inherited values are cleared; no step reads them, and a pin with a live launcher policy may not carry them.
   local -a dxvk_legacy_keys=(
     PIN_DXVK_LEGACY_COMMIT PIN_DXVK_LEGACY_TREE PIN_DXVK_LEGACY_VERSION_TAG
     PIN_DXVK_LEGACY_NESTED PIN_DXVK_LEGACY_TREE_SHA256
     PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256 PIN_DXVK_LEGACY_MAKEFILE_BLOB
   )
+  # SE4-P16 commit C: the stock GE-Proton11-16 reference of the single-DXVK artifact checks (scripts/verify-single-dxvk.py).
+  local -a stock_dxvk_keys=(
+    PIN_STOCK_PROTON_SHA256 PIN_STOCK_DXVK_COMMIT PIN_STOCK_DXVK_FILES
+  )
   local -a optional_keys=(PIN_PROTON_LAUNCHER_POLICY
     "${dxvk_legacy_keys[@]}"
+    "${stock_dxvk_keys[@]}"
     PIN_FFMPEG_CRYPTO_BUILD_SERIES
+    PIN_FFMPEG_CRYPTO_MODULE PIN_FFMPEG_GE_EXTRA_PROTOCOLS
     PIN_FFMPEG_DAV1D_PATCH_SHA256 PIN_FFMPEG_DAV1D_MAKEFILE_BLOB
     PIN_FFMPEG_MPEGVIDEO_PATCH_SHA256 PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB
     PIN_FFMPEG_AAC_PARSER_PATCH_SHA256 PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB
@@ -216,6 +224,7 @@ pinned_ge_load_config() {
     PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256 PIN_FFMPEG_HLS_INIT_CONFIG_HLS_BLOB
     PIN_FFMPEG_WAKE_FD_PATCH_SHA256 PIN_FFMPEG_WAKE_FD_BLOBS
     PIN_FFMPEG_EXPORTS_PATCH_SHA256 PIN_FFMPEG_EXPORTS_BLOBS
+    PIN_FFMPEG_HLS_RTMP_PATCH_SHA256 PIN_FFMPEG_HLS_RTMP_BLOBS
     PIN_GE_SKIP_PATCHES
     PIN_GE_PROTONFIXES_PATCH_POINT PIN_PIPER_BUILD_LAYOUT
     PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256)
@@ -257,6 +266,8 @@ pinned_ge_load_config() {
 
   # Historical pins retain their launcher patch. New pins can explicitly
   # select the unmodified upstream launcher without changing old identities.
+  # The three dual-DXVK values still load (historical pins); the policy table
+  # refuses them since SE4-P16 commit C.
   PIN_PROTON_LAUNCHER_POLICY="${PIN_PROTON_LAUNCHER_POLICY:-scoped-xrizer}"
   case "$PIN_PROTON_LAUNCHER_POLICY" in
     scoped-xrizer|upstream|dxvk-legacy|dxvk-legacy-verified|dxvk-legacy-verified-ge14) ;;
@@ -319,6 +330,12 @@ pinned_ge_load_config() {
       ;;
     5)
       for name in "${schema5_keys[@]}"; do
+        # SE4-P20 on GE-Proton11-19: PIN_FFMPEG_CRYPTO_MODULE=absent replaces the four crypto-build keys.
+        if [[ -n "${PIN_FFMPEG_CRYPTO_MODULE+present}" && "$name" == PIN_FFMPEG_CRYPTO_BUILD_* ]]; then
+          [[ -z "${seen[$name]+present}" ]] \
+            || pinned_ge_fail "PIN_FFMPEG_CRYPTO_MODULE=absent forbids $name" || return 1
+          continue
+        fi
         [[ -n "${seen[$name]+present}" ]] \
           || pinned_ge_fail "schema-5 key is absent from current file: $name" \
           || return 1
@@ -380,6 +397,7 @@ pinned_ge_load_config() {
     [[ "$PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB" =~ ^[0-9a-f]{40}$ ]] \
       || pinned_ge_fail "PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB is malformed" \
       || return 1
+    if [[ -z "${PIN_FFMPEG_CRYPTO_MODULE+present}" ]]; then
     [[ "$PIN_FFMPEG_CRYPTO_BUILD_ORIGIN" =~ ^[0-9a-f]{40}$ \
         && "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" =~ ^[0-9a-f]{40}$ ]] \
       || pinned_ge_fail "FFmpeg crypto-build origin or Makefile blob is malformed" \
@@ -388,6 +406,7 @@ pinned_ge_load_config() {
         && "$PIN_FFMPEG_CRYPTO_BUILD_SERIES_SHA256" =~ ^[0-9a-f]{64}$ ]] \
       || pinned_ge_fail "FFmpeg crypto-build patch or series digest is malformed" \
       || return 1
+    fi
     pinned_ge_ffmpeg_security_records >/dev/null || return 1
   fi
   [[ "$PIN_PACKAGE_RELEASE" =~ ^[0-9]+$ && "$PIN_DEFAULT_JOBS" =~ ^[1-9][0-9]*$ \
@@ -445,28 +464,35 @@ pinned_ge_load_config() {
   done
   [[ "$PIN_WITHOUT_NVIDIA_LIBS" =~ ^[01]$ && "$PIN_WITHOUT_VKLAYERS" =~ ^[01]$ ]] \
     || pinned_ge_fail "optional-component flags must be 0 or 1" || return 1
-  # Dual DXVK: the policy and the seven legacy-source keys come together or
-  # not at all, so a launcher that selects dxvk-legacy always has the payload.
+  # SE4-P16 commit C repealed the dual-DXVK mode. The seven PIN_DXVK_LEGACY_*
+  # keys survive only in historical pins, beside a repealed dual-DXVK policy
+  # (which the policy table refuses); a pin with a live policy may not carry
+  # any of them.
   legacy_key_count=0
   for name in "${dxvk_legacy_keys[@]}"; do
     [[ -z "${!name:-}" ]] || legacy_key_count=$((legacy_key_count + 1))
   done
-  if [[ "$legacy_key_count" != 0 ]] || pinned_ge_policy_has_dxvk_legacy; then
-    [[ "$legacy_key_count" == "${#dxvk_legacy_keys[@]}" ]] \
-      && pinned_ge_policy_has_dxvk_legacy \
-      && [[ "$PIN_SCHEMA_VERSION" == 5 \
-        && -n "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" ]] \
-      || pinned_ge_fail "dual DXVK requires launcher policy dxvk-legacy, schema 5, the AAC build module and every PIN_DXVK_LEGACY_* key" || return 1
-    [[ "$PIN_DXVK_LEGACY_COMMIT" =~ ^[0-9a-f]{40}$ \
-        && "$PIN_DXVK_LEGACY_TREE" =~ ^[0-9a-f]{40}$ \
-        && "$PIN_DXVK_LEGACY_VERSION_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]{15}$ \
-        && "$PIN_DXVK_LEGACY_TREE_SHA256" =~ ^[0-9a-f]{64}$ \
-        && "$PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256" =~ ^[0-9a-f]{64}$ \
-        && "$PIN_DXVK_LEGACY_MAKEFILE_BLOB" =~ ^[0-9a-f]{40}$ ]] \
-      || pinned_ge_fail "malformed PIN_DXVK_LEGACY_* identity" || return 1
-    [[ "$PIN_DXVK_LEGACY_VERSION_TAG" == *"-g${PIN_DXVK_LEGACY_COMMIT:0:15}" ]] \
-      || pinned_ge_fail "PIN_DXVK_LEGACY_VERSION_TAG does not describe PIN_DXVK_LEGACY_COMMIT" || return 1
-    pinned_ge_dxvk_legacy_rows >/dev/null || return 1
+  if [[ "$legacy_key_count" != 0 ]] && ! pinned_ge_policy_is_repealed_dxvk_legacy; then
+    pinned_ge_fail "PIN_DXVK_LEGACY_* keys belong to the dual-DXVK mode repealed in SE4-P16 commit C; launcher policy $PIN_PROTON_LAUNCHER_POLICY cannot carry them" || return 1
+  fi
+  # The stock DXVK reference comes whole or not at all, well formed (the
+  # artifact verifier requires it; scripts/verify-single-dxvk.py reads it).
+  local stock_key_count=0
+  for name in "${stock_dxvk_keys[@]}"; do
+    [[ -z "${!name:-}" ]] || stock_key_count=$((stock_key_count + 1))
+  done
+  if [[ "$stock_key_count" != 0 ]]; then
+    [[ "$stock_key_count" == "${#stock_dxvk_keys[@]}" \
+        && "$PIN_STOCK_PROTON_SHA256" =~ ^[0-9a-f]{64}$ \
+        && "$PIN_STOCK_DXVK_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+      || pinned_ge_fail "the stock DXVK reference needs PIN_STOCK_PROTON_SHA256, PIN_STOCK_DXVK_COMMIT and PIN_STOCK_DXVK_FILES, well formed" || return 1
+    local stock_row
+    local -a stock_rows
+    IFS=, read -r -a stock_rows <<<"$PIN_STOCK_DXVK_FILES"
+    for stock_row in "${stock_rows[@]}"; do
+      [[ "$stock_row" =~ ^((i386|x86_64)-windows/)?[A-Za-z0-9_.-]+:(exact:[0-9a-f]{64}|pe-stamps:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:[0-9a-f]{64})$ ]] \
+        || pinned_ge_fail "malformed PIN_STOCK_DXVK_FILES row: $stock_row" || return 1
+    done
   fi
   if [[ -n "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-}" ]]; then
     [[ "$PIN_SCHEMA_VERSION" == 5 \
@@ -549,6 +575,15 @@ pinned_ge_load_config() {
       || pinned_ge_fail "FFmpeg exports companion requires its patch digest, its postimage blobs and the wake-fd companion in schema 5" || return 1
     pinned_ge_ffmpeg_exports_blob_entries >/dev/null || return 1
   fi
+  if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}${PIN_FFMPEG_HLS_RTMP_BLOBS:-}" ]]; then
+    # The HLS and RTMP companion applies last: its hls.c preimage is the exports companion's postimage.
+    [[ "$PIN_SCHEMA_VERSION" == 5 \
+        && "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" =~ ^[0-9a-f]{64}$ \
+        && -n "${PIN_FFMPEG_HLS_RTMP_BLOBS:-}" \
+        && -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]] \
+      || pinned_ge_fail "FFmpeg HLS and RTMP companion requires its patch digest, its postimage blobs and the exports companion in schema 5" || return 1
+    pinned_ge_ffmpeg_hls_rtmp_blob_entries >/dev/null || return 1
+  fi
   if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
     pinned_ge_ge_skip_patch_entries >/dev/null || return 1
   fi
@@ -569,6 +604,47 @@ pinned_ge_load_config() {
     [[ "$PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256" =~ ^[0-9a-f]{64}$ ]] \
       || pinned_ge_fail "PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256 must be a lowercase SHA-256" || return 1
   fi
+  # SE4-P20 on GE-Proton11-19: GE's Makefile.in enables FFmpeg's crypto protocol itself, so the crypto build module
+  # (patches/ffmpeg-build) is not applied. Unset (every earlier pin): the module is applied and its keys are required.
+  if [[ -n "${PIN_FFMPEG_CRYPTO_MODULE+present}" ]]; then
+    [[ "$PIN_SCHEMA_VERSION" == 5 && "$PIN_FFMPEG_CRYPTO_MODULE" == absent \
+        && -z "${PIN_FFMPEG_CRYPTO_BUILD_SERIES+present}" ]] \
+      || pinned_ge_fail "PIN_FFMPEG_CRYPTO_MODULE must be absent, in schema 5, without PIN_FFMPEG_CRYPTO_BUILD_SERIES" || return 1
+  fi
+  # SE4-P20 on GE-Proton11-19: the FFmpeg protocols GE's Makefile.in enables beyond https and crypto (GE-Proton11-19: rtmp and
+  # rtmps, for GE's winedmo RTMP patch). The reviewed value is exactly rtmp,rtmps, and only with PIN_FFMPEG_CRYPTO_MODULE=absent,
+  # whose checks read GE's protocol list. Unset (every earlier pin): FFmpeg enables no protocol beyond the project's set.
+  if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS+present}" ]]; then
+    [[ "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS" == rtmp,rtmps && -n "${PIN_FFMPEG_CRYPTO_MODULE+present}" ]] \
+      || pinned_ge_fail "PIN_FFMPEG_GE_EXTRA_PROTOCOLS must be rtmp,rtmps, with PIN_FFMPEG_CRYPTO_MODULE=absent" || return 1
+  fi
+}
+
+# SE4-P20 on GE-Proton11-19: true when the pin applies no FFmpeg crypto build module (PIN_FFMPEG_CRYPTO_MODULE=absent).
+pinned_ge_ffmpeg_crypto_module_absent() {
+  [[ "${PIN_FFMPEG_CRYPTO_MODULE:-}" == absent ]]
+}
+
+# SE4-P20 on GE-Proton11-19 (PIN_FFMPEG_CRYPTO_MODULE=absent): GE's Makefile.in, or the FFmpeg module chain's postimage of it,
+# enables FFmpeg's crypto protocol exactly once, and its --enable-protocol= set is exactly https, crypto and the pin's
+# PIN_FFMPEG_GE_EXTRA_PROTOCOLS, one protocol per line.
+pinned_ge_require_ge_ffmpeg_protocols() {
+  local makefile="$1" actual expected
+  [[ -f "$makefile" && ! -L "$makefile" ]] \
+    || pinned_ge_fail "Makefile.in is absent or unsafe: $makefile" || return 1
+  [[ "$(rg -c '^[[:space:]]*--enable-protocol=crypto[[:space:]]*\\$' "$makefile" || true)" == 1 ]] \
+    || pinned_ge_fail "FFmpeg crypto protocol is not enabled exactly once" || return 1
+  actual="$(LC_ALL=C sed -n 's/^[[:space:]]*--enable-protocol=\([a-z0-9_]*\)[[:space:]]*\\$/\1/p' "$makefile" | LC_ALL=C sort)"
+  expected="$({
+    printf '%s\n' https crypto
+    [[ -z "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]] || tr , '\n' <<<"$PIN_FFMPEG_GE_EXTRA_PROTOCOLS"
+  } | LC_ALL=C sort)"
+  [[ "$actual" == "$expected" \
+      && "$(grep -c -F -e 'enable-protocol' "$makefile" || true)" == "$(wc -l <<<"$expected")" ]] || {
+    printf 'Makefile.in FFmpeg protocols:\n%s\nExpected:\n%s\n' "$actual" "$expected" >&2
+    pinned_ge_fail "Makefile.in enables an unexpected FFmpeg protocol set"
+    return 1
+  }
 }
 
 # SE4-P13 (GE-Proton11-14): the state value final_diff_check_baseline_match. Without PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256 (every
@@ -698,6 +774,12 @@ pinned_ge_require_ge_skip_state() {
   forms_expected="$(pinned_ge_ge_skip_forms_value "$driver")" || return 1
   [[ "$forms_record" == "$forms_expected" ]] \
     || pinned_ge_fail "skipped GE patch form record differs from the generated driver: $file" || return 1
+  # Every dir-member skip of the driver: a directory's other skipped members are not logged as applied (SE4-P20 on
+  # GE-Proton11-19 skips seven ge-video-rework members). Identical for a pin with one dir-member skip per directory.
+  local -A dir_member_skips=()
+  while IFS=$'\t' read -r path form; do
+    [[ "$form" == dir-member ]] && dir_member_skips["$path"]=1
+  done < <(pinned_ge_ge_skip_forms "$driver")
   while IFS=$'\t' read -r path form; do
     [[ "$form" == dir-member ]] || continue
     dir="${path%/*}"
@@ -719,7 +801,8 @@ pinned_ge_require_ge_skip_state() {
     expected_members="$(
       for member in "$source_dir/$dir"/*.patch; do
         member="${member##*/}"
-        [[ "$member" == "$name" ]] || printf 'WINE: -RTSP- applying GE patch (skip-aware directory): %s/%s\n' "$dir" "$member"
+        [[ -n "${dir_member_skips[$dir/$member]+present}" ]] \
+          || printf 'WINE: -RTSP- applying GE patch (skip-aware directory): %s/%s\n' "$dir" "$member"
       done | LC_ALL=C sort)"
     logged_members="$(grep -E "^WINE: -RTSP- applying GE patch \(skip-aware directory\): $dir/[^/]+$" "$log" | LC_ALL=C sort)"
     [[ -n "$expected_members" && "$expected_members" == "$logged_members" ]] \
@@ -760,7 +843,7 @@ pinned_ge_hls_init_config_patch() {
 }
 
 # The FFmpeg thread wake-fd companion (SE4-P9, E6/0064): applied after every other companion except the read-only exports one
-# (SE4-P13 freeze, Q2), which, when pinned, follows it.
+# (SE4-P13 freeze, Q2) and the HLS and RTMP one, which, when pinned, follow it.
 pinned_ge_wake_fd_patch() {
   local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch"
   [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
@@ -814,21 +897,42 @@ pinned_ge_ffmpeg_exports_patch() {
 }
 
 # PIN_FFMPEG_EXPORTS_BLOBS=<libavformat/path>:<git blob>[,...]: as PIN_FFMPEG_WAKE_FD_BLOBS, the post-image blob of every file the
-# exports companion touches, in sorted path order; applied last, these are the files' final blobs.
+# exports companion touches, in sorted path order. These are the files' final blobs, except for a file that the HLS and RTMP
+# companion touches again.
 pinned_ge_ffmpeg_exports_blob_entries() {
-  [[ -n "${PIN_FFMPEG_EXPORTS_BLOBS:-}" ]] || return 0
+  pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_EXPORTS_BLOBS
+}
+
+# The FFmpeg HLS and RTMP companion: applied after the exports one, as the last.
+pinned_ge_ffmpeg_hls_rtmp_patch() {
+  local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch"
+  [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" \
+      && "$(pinned_ge_sha256 "$patch")" == "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" ]] \
+    || pinned_ge_fail "FFmpeg HLS and RTMP companion differs from the selected pin" || return 1
+  printf '%s\n' "$patch"
+}
+
+# PIN_FFMPEG_HLS_RTMP_BLOBS: as PIN_FFMPEG_EXPORTS_BLOBS. This companion is applied last, so these are always final blobs.
+pinned_ge_ffmpeg_hls_rtmp_blob_entries() {
+  pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_HLS_RTMP_BLOBS
+}
+
+# Prints "path<TAB>blob" for each entry of the pin key KEY, a list <libavformat/path>:<git blob>[,...] in sorted path order.
+pinned_ge_ffmpeg_companion_blob_entries() {
+  local key="$1"
+  [[ -n "${!key:-}" ]] || return 0
   local LC_ALL=C
-  local value="$PIN_FFMPEG_EXPORTS_BLOBS" entry path previous=""
+  local value="${!key}" entry path previous=""
   local -a entries
   [[ "$value" != ,* && "$value" != *, && "$value" != *,,* ]] \
-    || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS has an empty entry" || return 1
+    || pinned_ge_fail "$key has an empty entry" || return 1
   IFS=, read -r -a entries <<<"$value"
   for entry in "${entries[@]}"; do
     [[ "$entry" =~ ^(libavformat/[A-Za-z0-9_.-]+):([0-9a-f]{40})$ ]] \
-      || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS entry is not <libavformat/file>:<git blob>: $entry" || return 1
+      || pinned_ge_fail "$key entry is not <libavformat/file>:<git blob>: $entry" || return 1
     path="${BASH_REMATCH[1]}"
     [[ -z "$previous" || "$previous" < "$path" ]] \
-      || pinned_ge_fail "PIN_FFMPEG_EXPORTS_BLOBS is not in strictly ascending path order at: $path" || return 1
+      || pinned_ge_fail "$key is not in strictly ascending path order at: $path" || return 1
     previous="$path"
     printf '%s\t%s\n' "$path" "${BASH_REMATCH[2]}"
   done
@@ -840,6 +944,15 @@ pinned_ge_ffmpeg_exports_blob() {
   while IFS=$'\t' read -r path blob; do
     [[ "$path" != "$want" ]] || { printf '%s\n' "$blob"; return 0; }
   done < <(pinned_ge_ffmpeg_exports_blob_entries)
+  return 0
+}
+
+# Final blob of one libavformat file after the HLS and RTMP companion; prints nothing when it does not touch the file.
+pinned_ge_ffmpeg_hls_rtmp_blob() {
+  local want="$1" path blob
+  while IFS=$'\t' read -r path blob; do
+    [[ "$path" != "$want" ]] || { printf '%s\n' "$blob"; return 0; }
+  done < <(pinned_ge_ffmpeg_hls_rtmp_blob_entries)
   return 0
 }
 
@@ -856,10 +969,12 @@ pinned_ge_ffmpeg_exports_option_names() {
   return 0
 }
 
-# The final blob of one libavformat file: the exports companion's when it touches the file, else DEFAULT (unchanged without it).
+# The final blob of one libavformat file: that of the last companion which touches it, first the HLS and RTMP one, then the
+# exports one, else DEFAULT (unchanged without them).
 pinned_ge_ffmpeg_final_blob() {
   local blob
-  blob="$(pinned_ge_ffmpeg_exports_blob "$1")" || return 1
+  blob="$(pinned_ge_ffmpeg_hls_rtmp_blob "$1")" || return 1
+  [[ -n "$blob" ]] || blob="$(pinned_ge_ffmpeg_exports_blob "$1")" || return 1
   printf '%s\n' "${blob:-$2}"
 }
 
@@ -890,6 +1005,10 @@ pinned_ge_ffmpeg_playback_records() {
     printf 'ffmpeg_exports_patch_sha256\t%s\nffmpeg_exports_blobs\t%s\n' \
       "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" "$PIN_FFMPEG_EXPORTS_BLOBS"
   fi
+  if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+    printf 'ffmpeg_hls_rtmp_patch_sha256\t%s\nffmpeg_hls_rtmp_blobs\t%s\n' \
+      "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" "$PIN_FFMPEG_HLS_RTMP_BLOBS"
+  fi
 }
 
 pinned_ge_require_ffmpeg_playback_state() {
@@ -918,22 +1037,19 @@ pinned_ge_rtsps_transport_patch() {
 }
 
 pinned_ge_ffmpeg_final_makefile_blob() {
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    # SE4-P20 on GE-Proton11-19: no crypto build module; the chain starts from GE's own Makefile.in.
+    printf '%s\n' "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-$PIN_MAKEFILE_IN_BLOB}}}"
+    return 0
+  fi
   printf '%s\n' "${PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB:-${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB}}}"
 }
 
-# The final root Makefile.in postimage of the whole module chain: the dual-DXVK
-# module is applied after the FFmpeg modules, so its blob is the final one when
-# the pin has it. FFmpeg-only pins are unchanged.
+# The final root Makefile.in postimage of the whole module chain. Since
+# SE4-P16 commit C (the dual-DXVK repeal) no module follows the FFmpeg ones,
+# so the FFmpeg chain's blob is the final one.
 pinned_ge_final_makefile_blob() {
-  printf '%s\n' "${PIN_DXVK_LEGACY_MAKEFILE_BLOB:-$(pinned_ge_ffmpeg_final_makefile_blob)}"
-}
-
-pinned_ge_dxvk_legacy_makefile_patch() {
-  local patch="$PINNED_GE_ROOT/patches/proposed/dxvk-legacy-build-module.patch"
-  [[ -n "${PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256:-}" \
-      && "$(pinned_ge_sha256 "$patch")" == "$PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256" ]] \
-    || pinned_ge_fail "dxvk-legacy build patch differs from the selected pin" || return 1
-  printf '%s\n' "$patch"
+  pinned_ge_ffmpeg_final_makefile_blob
 }
 
 pinned_ge_mpegvideo_build_patch() {
@@ -1197,6 +1313,12 @@ pinned_ge_require_ffmpeg_config_surface() {
   [[ "$schema" == 4 ]] || crypto_value=1
   pinned_ge_require_exact_ffmpeg_define \
     "$components" CONFIG_CRYPTO_PROTOCOL "$crypto_value" || return 1
+  # SE4-P20 on GE-Proton11-19: the protocols GE's Makefile.in enables beyond the project's set (rtmp, rtmps).
+  if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+    for symbol in $(tr , '\n' <<<"$PIN_FFMPEG_GE_EXTRA_PROTOCOLS" | tr '[:lower:]' '[:upper:]'); do
+      pinned_ge_require_exact_ffmpeg_define "$components" "CONFIG_${symbol}_PROTOCOL" 1 || return 1
+    done
+  fi
 
   enabled_protocols="$(
     LC_ALL=C awk '
@@ -1210,6 +1332,9 @@ pinned_ge_require_ffmpeg_config_surface() {
       CONFIG_TCP_PROTOCOL CONFIG_TLS_PROTOCOL CONFIG_UDP_PROTOCOL
     if [[ "$schema" == 5 ]]; then
       printf '%s\n' CONFIG_CRYPTO_PROTOCOL
+    fi
+    if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+      tr , '\n' <<<"$PIN_FFMPEG_GE_EXTRA_PROTOCOLS" | tr '[:lower:]' '[:upper:]' | sed 's/.*/CONFIG_&_PROTOCOL/'
     fi
   } | LC_ALL=C sort)"
   [[ "$enabled_protocols" == "$expected_protocols" ]] || {
@@ -2043,217 +2168,42 @@ pinned_ge_repo_state_digest() {
 }
 
 # ---------------------------------------------------------------------------
-# Dual DXVK (policy dxvk-legacy): the legacy DXVK source tree.
-#
-# The tree is not a submodule. It is exported at prepare time with `git
-# archive` from the already materialized DXVK object stores, after every
-# commit and tree id has been checked against the pin, into
-# $SOURCE_DIR/dxvk-legacy/dxvk (no .git). The root checkout ignores it through
-# .git/info/exclude, so the GE root state digest is unchanged; the exported
-# tree is bound separately by dxvk_legacy_source_sha256.
+# Single DXVK (SE4-P16 commit C): GE-Proton11-16's DXVK and launcher, nothing
+# beside them. The dual-DXVK mode (the legacy DXVK export, its build module,
+# its object stores and its records) was repealed; these functions check that
+# nothing of it is left and that the stock reference of the artifact's
+# single-DXVK checks (scripts/verify-single-dxvk.py) is bound in the pin.
 # ---------------------------------------------------------------------------
 
-pinned_ge_dxvk_legacy_enabled() {
-  [[ -n "${PIN_DXVK_LEGACY_COMMIT:-}" ]]
+# Fail unless the pin binds the whole stock GE-Proton11-16 reference
+# (PIN_STOCK_*): no single-DXVK check may pass without its reference.
+pinned_ge_require_stock_dxvk_reference() {
+  [[ -n "${PIN_STOCK_PROTON_SHA256:-}" && -n "${PIN_STOCK_DXVK_COMMIT:-}" && -n "${PIN_STOCK_DXVK_FILES:-}" ]] \
+    || pinned_ge_fail "the pin binds no stock GE-Proton11-16 DXVK reference (PIN_STOCK_*); the single-DXVK checks cannot run" \
+    || return 1
 }
 
-# Rows "<path inside dxvk>\t<commit>\t<tree>": "." is DXVK itself, then the
-# nested pins in pin order (a parent must precede its children; verify_stores
-# fails otherwise, because it resolves each gitlink in the earlier row).
-pinned_ge_dxvk_legacy_rows() {
-  local entry path commit tree seen_rows=","
-  local -a entries
-  printf '.\t%s\t%s\n' "$PIN_DXVK_LEGACY_COMMIT" "$PIN_DXVK_LEGACY_TREE"
-  IFS=',' read -r -a entries <<<"$PIN_DXVK_LEGACY_NESTED"
-  [[ "${#entries[@]}" -gt 0 ]] \
-    || pinned_ge_fail "PIN_DXVK_LEGACY_NESTED is empty" || return 1
-  for entry in "${entries[@]}"; do
-    IFS=: read -r path commit tree <<<"$entry"
-    [[ "$entry" == "$path:$commit:$tree" \
-        && "$path" =~ ^[A-Za-z0-9_-][A-Za-z0-9._/-]*$ \
-        && "$path" != */ && "$path" != *//* && "$path" != *..* \
-        && "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] \
-      || pinned_ge_fail "malformed PIN_DXVK_LEGACY_NESTED entry: $entry" || return 1
-    [[ "$seen_rows" != *",$path,"* ]] \
-      || pinned_ge_fail "PIN_DXVK_LEGACY_NESTED path is repeated: $path" || return 1
-    seen_rows="$seen_rows$path,"
-    printf '%s\t%s\t%s\n' "$path" "$commit" "$tree"
-  done
-}
-
-# Check, in the materialized object stores and without any fetch, that each
-# pinned commit exists, has the pinned tree, and is the gitlink its parent
-# pins. Prints nothing; fails closed on the first difference.
-pinned_ge_dxvk_legacy_verify_stores() {
-  local source="$1" rows path commit tree repo actual
-  local parent_path parent_commit parent_repo relative link candidate
-  local -A commit_of=() repo_of=()
-
-  rows="$(pinned_ge_dxvk_legacy_rows)" || return 1
-  while IFS=$'\t' read -r path commit tree; do
-    if [[ "$path" == . ]]; then repo="$source/dxvk"; else repo="$source/dxvk/$path"; fi
-    [[ -d "$repo" && ! -L "$repo" && -e "$repo/.git" ]] \
-      || pinned_ge_fail "legacy DXVK store is absent: dxvk/$path" || return 1
-    pinned_ge_git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null \
-      || pinned_ge_fail "legacy DXVK commit $commit is absent from the store dxvk/$path" || return 1
-    actual="$(pinned_ge_git -C "$repo" rev-parse --verify "$commit^{tree}" 2>/dev/null)" \
-      || pinned_ge_fail "legacy DXVK commit $commit has no readable tree in dxvk/$path" || return 1
-    [[ "$actual" == "$tree" ]] \
-      || pinned_ge_fail "legacy DXVK tree of dxvk/$path is $actual, expected $tree" || return 1
-    commit_of["$path"]="$commit"
-    repo_of["$path"]="$repo"
-    if [[ "$path" != . ]]; then
-      # The nearest enclosing pinned repository must pin this commit as a gitlink.
-      parent_path="."
-      for candidate in "${!commit_of[@]}"; do
-        if [[ "$candidate" != . && "$path" == "$candidate"/* \
-            && ( "$parent_path" == . || "${#candidate}" -gt "${#parent_path}" ) ]]; then
-          parent_path="$candidate"
-        fi
-      done
-      parent_commit="${commit_of[$parent_path]}"
-      parent_repo="${repo_of[$parent_path]}"
-      if [[ "$parent_path" == . ]]; then relative="$path"; else relative="${path#"$parent_path"/}"; fi
-      link="$(pinned_ge_git -C "$parent_repo" ls-tree "$parent_commit" -- "$relative" \
-        | awk -F '[ \t]' '$1 == "160000" && $2 == "commit" {print $3}')"
-      [[ "$link" == "$commit" ]] \
-        || pinned_ge_fail "dxvk/$path is not the gitlink pinned by its parent legacy commit" || return 1
-    fi
-  done <<<"$rows"
-}
-
-# Verify an extracted tree of one repository against the committed objects:
-# exactly the committed blobs, byte for byte (git blob ids), with the
-# committed executable bits and no symlinks or extra files.
-pinned_ge_dxvk_legacy_check_extracted() {
-  local repo="$1" commit="$2" stage="$3"
-  pinned_ge_git -C "$repo" ls-tree -r -z "$commit" \
-    | python3 -I -c '
-import hashlib, os, stat, sys
-stage = sys.argv[1]
-expected = {}
-for record in sys.stdin.buffer.read().split(b"\0"):
-    if not record:
-        continue
-    meta, _, path = record.partition(b"\t")
-    mode, kind, oid = meta.decode().split()
-    if kind == "commit":
-        continue
-    if mode not in ("100644", "100755") or kind != "blob":
-        raise SystemExit("unsupported tree entry (%s %s): %s" % (mode, kind, path.decode(errors="replace")))
-    expected[os.fsdecode(path)] = (mode, oid)
-found = set()
-for directory, names, files in os.walk(stage):
-    for name in files + [n for n in names if os.path.islink(os.path.join(directory, n))]:
-        found.add(os.path.relpath(os.path.join(directory, name), stage))
-if found != set(expected):
-    raise SystemExit("extracted file set differs from the commit: +%d -%d" % (
-        len(found - set(expected)), len(set(expected) - found)))
-for path, (mode, oid) in expected.items():
-    full = os.path.join(stage, path)
-    info = os.lstat(full)
-    if not stat.S_ISREG(info.st_mode):
-        raise SystemExit("not a regular file: " + path)
-    with open(full, "rb") as handle:
-        data = handle.read()
-    if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != oid:
-        raise SystemExit("content differs from the committed blob: " + path)
-    if bool(info.st_mode & 0o111) != (mode == "100755"):
-        raise SystemExit("executable bit differs from the commit: " + path)
-' "$stage"
-}
-
-pinned_ge_dxvk_legacy_source_digest() {
-  local tree="$1" digest
-  [[ -d "$tree" && ! -L "$tree" ]] \
-    || pinned_ge_fail "legacy DXVK source tree is absent or unsafe: $tree" || return 1
-  digest="$(bash "$PINNED_GE_ROOT/scripts/hash-source-tree.sh" --tree "$tree" \
-    | awk -F '\t' '$1 == "normalized_tar_sha256" {print $2}')" || return 1
-  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] \
-    || pinned_ge_fail "could not hash the legacy DXVK source tree" || return 1
-  printf '%s\n' "$digest"
-}
-
-# Export the pinned legacy tree to "$2" (must not exist; its parent must).
-# Deterministic: fixed archive and process umask, no user/system Git config.
-pinned_ge_dxvk_legacy_export() (
-  set -euo pipefail
-  local source="$1" dest="$2" rows path commit tree repo stage work n=0
-  local -a scratch=()
-  trap 'rm -rf -- ${scratch[@]+"${scratch[@]}"}' EXIT
-
-  pinned_ge_dxvk_legacy_enabled \
-    || pinned_ge_fail "selected pin has no legacy DXVK source" || return 1
-  [[ ! -e "$dest" && ! -L "$dest" && -d "$(dirname -- "$dest")" ]] \
-    || pinned_ge_fail "legacy DXVK export destination exists or has no parent: $dest" || return 1
-  pinned_ge_dxvk_legacy_verify_stores "$source" || return 1
-  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-  umask 022
-  work="$(mktemp -d "$(dirname -- "$dest")/.dxvk-legacy-export.XXXXXX")"
-  scratch+=("$work")
-  chmod 0755 "$work"
-  mkdir -m 0755 "$work/tree" "$work/tree/dxvk" "$work/stage"
-  rows="$(pinned_ge_dxvk_legacy_rows)"
-  while IFS=$'\t' read -r path commit tree; do
-    n=$((n + 1))
-    if [[ "$path" == . ]]; then repo="$source/dxvk"; else repo="$source/dxvk/$path"; fi
-    stage="$work/stage/$n"
-    mkdir -m 0755 "$stage"
-    pinned_ge_git -c tar.umask=0022 -C "$repo" archive --format=tar "$commit" \
-      | tar -x -p --no-same-owner -C "$stage" \
-      || pinned_ge_fail "git archive failed for dxvk/$path" || return 1
-    pinned_ge_dxvk_legacy_check_extracted "$repo" "$commit" "$stage" \
-      || pinned_ge_fail "exported legacy DXVK files differ from the committed objects: dxvk/$path" || return 1
-  done <<<"$rows"
-  # Assemble parents first so every nested tree lands in its gitlink directory.
-  n=0
-  while IFS=$'\t' read -r path commit tree; do
-    n=$((n + 1))
-    if [[ "$path" == . ]]; then
-      cp -a -- "$work/stage/$n/." "$work/tree/dxvk/"
-    else
-      # shellcheck disable=SC2174 # intended: -m sets the mode only of a directory this call creates
-      mkdir -p -m 0755 -- "$work/tree/dxvk/$path"
-      cp -a -- "$work/stage/$n/." "$work/tree/dxvk/$path/"
-    fi
-  done <<<"$rows"
-  mv -T -- "$work/tree" "$dest"
-)
-
-# Keep the exported tree out of the root checkout's untracked-file inventory.
-pinned_ge_dxvk_legacy_ensure_excluded() {
-  local source="$1" exclude
+# The prepared-tree counterparts of the artifact's single-DXVK checks: the
+# prepared launcher is stock's (PIN_STOCK_PROTON_SHA256); the tree has no
+# dxvk-legacy export (no dxvk-legacy path at its root, no exclude entry for
+# one, no dxvk-legacy rule in the root Makefile.in); and the prepared state
+# has no dxvk_legacy_* record.
+pinned_ge_require_single_dxvk_prepared() {
+  local source="$1" state_file="$2" exclude
+  pinned_ge_require_stock_dxvk_reference || return 1
+  [[ -f "$source/proton" && ! -L "$source/proton" \
+      && "$(pinned_ge_sha256 "$source/proton")" == "$PIN_STOCK_PROTON_SHA256" ]] \
+    || pinned_ge_fail "prepared launcher is not stock GE-Proton11-16's launcher (PIN_STOCK_PROTON_SHA256)" || return 1
+  [[ ! -e "$source/dxvk-legacy" && ! -L "$source/dxvk-legacy" ]] \
+    || pinned_ge_fail "prepared tree carries a dxvk-legacy export" || return 1
   exclude="$(pinned_ge_git -C "$source" rev-parse --git-path info/exclude)" || return 1
   [[ "$exclude" == /* ]] || exclude="$source/$exclude"
-  mkdir -p -- "$(dirname -- "$exclude")" || return 1
-  grep -qxF '/dxvk-legacy/' "$exclude" 2>/dev/null \
-    || printf '/dxvk-legacy/\n' >>"$exclude"
-}
-
-# State records for the prepared state and the build invocation. Empty for
-# pins without the legacy DXVK, so historical receipts stay byte-identical.
-pinned_ge_dxvk_legacy_records() {
-  local source_sha256="$1"
-  pinned_ge_dxvk_legacy_enabled || return 0
-  printf 'dxvk_legacy_commit\t%s\n' "$PIN_DXVK_LEGACY_COMMIT"
-  printf 'dxvk_legacy_source_sha256\t%s\n' "$source_sha256"
-  printf 'dxvk_legacy_makefile_patch_sha256\t%s\n' "$PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256"
-  printf 'dxvk_legacy_makefile_blob\t%s\n' "$PIN_DXVK_LEGACY_MAKEFILE_BLOB"
-}
-
-# Re-hash the exported tree and compare it with the pin and with every record.
-pinned_ge_require_dxvk_legacy_state() {
-  local source="$1" state_file="$2" digest key expected
-  pinned_ge_dxvk_legacy_enabled || return 0
-  digest="$(pinned_ge_dxvk_legacy_source_digest "$source/dxvk-legacy")" || return 1
-  [[ "$digest" == "$PIN_DXVK_LEGACY_TREE_SHA256" ]] \
-    || pinned_ge_fail "exported legacy DXVK tree differs from PIN_DXVK_LEGACY_TREE_SHA256" || return 1
-  pinned_ge_dxvk_legacy_makefile_patch >/dev/null || return 1
-  while IFS=$'\t' read -r key expected; do
-    [[ -n "$key" ]] || continue
-    [[ "$(pinned_ge_state_value "$state_file" "$key")" == "$expected" ]] \
-      || pinned_ge_fail "prepared-state legacy DXVK record differs for $key" || return 1
-  done < <(pinned_ge_dxvk_legacy_records "$digest")
+  ! grep -qF 'dxvk-legacy' "$exclude" 2>/dev/null \
+    || pinned_ge_fail "prepared checkout still excludes a dxvk-legacy export" || return 1
+  ! grep -qF 'dxvk-legacy' "$source/Makefile.in" \
+    || pinned_ge_fail "prepared root Makefile.in carries the repealed dxvk-legacy build module" || return 1
+  ! grep -q '^dxvk_legacy_' "$state_file" \
+    || pinned_ge_fail "prepared state carries dxvk_legacy_* records" || return 1
 }
 
 pinned_ge_require_prepared_ffmpeg_security_provenance() (
@@ -2364,9 +2314,22 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       || pinned_ge_fail "FFmpeg exports companion audit differs from the pin" || return 1
     while IFS=$'\t' read -r exports_path exports_blob; do
       expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$exports_path" | LC_ALL=C sort -u)"
-      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$exports_path")" == "$exports_blob" ]] \
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$exports_path")" \
+          == "$(pinned_ge_ffmpeg_final_blob "$exports_path" "$exports_blob")" ]] \
         || pinned_ge_fail "prepared FFmpeg $exports_path differs from the exports companion postimage" || return 1
     done < <(pinned_ge_ffmpeg_exports_blob_entries)
+  fi
+  if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+    local hls_rtmp_path hls_rtmp_blob
+    pinned_ge_ffmpeg_hls_rtmp_patch >/dev/null || return 1
+    [[ "$(pinned_ge_state_value "$patch_audit" hls_rtmp_patch_sha256)" == "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" \
+        && "$(pinned_ge_state_value "$patch_audit" hls_rtmp_blobs)" == "$PIN_FFMPEG_HLS_RTMP_BLOBS" ]] \
+      || pinned_ge_fail "FFmpeg HLS and RTMP companion audit differs from the pin" || return 1
+    while IFS=$'\t' read -r hls_rtmp_path hls_rtmp_blob; do
+      expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$hls_rtmp_path" | LC_ALL=C sort -u)"
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$hls_rtmp_path")" == "$hls_rtmp_blob" ]] \
+        || pinned_ge_fail "prepared FFmpeg $hls_rtmp_path differs from the HLS and RTMP companion postimage" || return 1
+    done < <(pinned_ge_ffmpeg_hls_rtmp_blob_entries)
   fi
   touched_count="$(wc -l <<<"$expected_touched_paths")"
   series_digest="$(pinned_ge_series_digest "$patch_root" "$series")" || return 1
@@ -2397,6 +2360,7 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       -v hls_init_config="${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" \
       -v wake_fd="${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
       -v exports="${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" \
+      -v hls_rtmp="${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" \
       -v hls_early_seek="${PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256:-}" '
     BEGIN {
       unique["ffmpeg_security_patch_audit_version"] = 1
@@ -2442,6 +2406,10 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       if (exports != "") {
         unique["exports_patch_sha256"] = 1
         unique["exports_blobs"] = 1
+      }
+      if (hls_rtmp != "") {
+        unique["hls_rtmp_patch_sha256"] = 1
+        unique["hls_rtmp_blobs"] = 1
       }
     }
     $1 == "patch" {
@@ -2543,6 +2511,11 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
 pinned_ge_require_prepared_ffmpeg_crypto_build_provenance() (
   set -euo pipefail
 
+  # SE4-P20 on GE-Proton11-19: no crypto build module (PIN_FFMPEG_CRYPTO_MODULE=absent); GE's own Makefile.in is checked.
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    pinned_ge_require_prepared_ge_ffmpeg_crypto_provenance "$@"
+    return
+  fi
   local source="$1"
   local state_dir="$2"
   local state_file patch_root series audit record entry origin patch_sha
@@ -2575,22 +2548,9 @@ pinned_ge_require_prepared_ffmpeg_crypto_build_provenance() (
   [[ "$makefile_blob" == "$(pinned_ge_final_makefile_blob)" ]] \
     || pinned_ge_fail "FFmpeg final Makefile differs from its pin" \
     || return 1
-  # The dual-DXVK module (last in the chain) is peeled first, on a scratch copy
-  # in its own throwaway repository; the FFmpeg checks below then see the
-  # FFmpeg-final Makefile exactly as for pins without it.
+  # The FFmpeg modules are the whole chain since SE4-P16 commit C repealed the
+  # dual-DXVK module that followed them.
   base_makefile_dir="$source"
-  if [[ -n "${PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256:-}" ]]; then
-    base_makefile_dir="$(mktemp -d "${TMPDIR:-/tmp}/dxvk-legacy-makefile-chain.XXXXXX")"
-    scratch_dirs+=("$base_makefile_dir")
-    pinned_ge_git -C "$base_makefile_dir" init --quiet || return 1
-    cp -- "$source/Makefile.in" "$base_makefile_dir/Makefile.in"
-    pinned_ge_git -C "$base_makefile_dir" apply --reverse --whitespace=error-all -- \
-      "$(pinned_ge_dxvk_legacy_makefile_patch)" \
-      || pinned_ge_fail "dxvk-legacy patch cannot be peeled from the final Makefile" || return 1
-    [[ "$(pinned_ge_git -C "$base_makefile_dir" hash-object --no-filters -- Makefile.in)" \
-        == "$(pinned_ge_ffmpeg_final_makefile_blob)" ]] \
-      || pinned_ge_fail "Makefile without the dxvk-legacy module differs from the FFmpeg module chain" || return 1
-  fi
   # The AAC hunk sits in the trailing context of the MPEGVIDEO hunk, so the
   # earlier modules are checked in reverse application order on a scratch copy
   # (its own throwaway repository) after the AAC module has been peeled for real.
@@ -2679,6 +2639,66 @@ pinned_ge_require_prepared_ffmpeg_crypto_build_provenance() (
         ffmpeg_crypto_build_makefile_blob)" == "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB" ]] \
     || pinned_ge_fail "prepared-state FFmpeg crypto-build provenance is inconsistent" \
     || return 1
+)
+
+# SE4-P20 on GE-Proton11-19 (PIN_FFMPEG_CRYPTO_MODULE=absent): the prepared Makefile.in is the pinned final blob; peeling the
+# FFmpeg modules in reverse order on a scratch copy (its own throwaway repository) gives each pinned intermediate blob and, at
+# the end, GE's own Makefile.in (PIN_MAKEFILE_IN_BLOB); GE's protocol set is the pinned one; no crypto-build audit exists; the
+# prepared state records ffmpeg_crypto_module=absent (and the GE extra protocols, when pinned) and no crypto-build key.
+pinned_ge_require_prepared_ge_ffmpeg_crypto_provenance() (
+  set -euo pipefail
+
+  local source="$1"
+  local state_dir="$2"
+  local state_file chain_dir patch expected
+  local -a scratch_dirs=() peel=()
+  trap 'rm -rf -- ${scratch_dirs[@]+"${scratch_dirs[@]}"}' EXIT
+
+  source="$(realpath -e -- "$source")"
+  state_dir="$(realpath -e -- "$state_dir")"
+  state_file="$state_dir/prepared-source.tsv"
+  [[ -f "$state_file" && ! -L "$state_file" ]] \
+    || pinned_ge_fail "prepared-state record is absent or unsafe: $state_file" || return 1
+  [[ ! -e "$state_dir/ffmpeg-crypto-build-audit.tsv" && ! -L "$state_dir/ffmpeg-crypto-build-audit.tsv" ]] \
+    || pinned_ge_fail "an FFmpeg crypto-build audit exists, but the pin applies no crypto build module" || return 1
+  [[ "$(pinned_ge_git -C "$source" hash-object --no-filters -- Makefile.in)" == "$(pinned_ge_final_makefile_blob)" ]] \
+    || pinned_ge_fail "FFmpeg final Makefile differs from its pin" || return 1
+  pinned_ge_require_ge_ffmpeg_protocols "$source/Makefile.in" || return 1
+  chain_dir="$(mktemp -d "${TMPDIR:-/tmp}/ffmpeg-makefile-chain.XXXXXX")"
+  scratch_dirs+=("$chain_dir")
+  pinned_ge_git -C "$chain_dir" init --quiet || return 1
+  cp -- "$source/Makefile.in" "$chain_dir/Makefile.in"
+  # Reverse application order: each module's preimage is the previous module's pinned postimage, the first one's GE's blob.
+  if [[ -n "${PIN_FFMPEG_AAC_PARSER_PATCH_SHA256:-}" ]]; then
+    peel+=("$(pinned_ge_aac_parser_build_patch)" "${PIN_FFMPEG_MPEGVIDEO_MAKEFILE_BLOB:-}")
+  fi
+  if [[ -n "${PIN_FFMPEG_MPEGVIDEO_PATCH_SHA256:-}" ]]; then
+    peel+=("$(pinned_ge_mpegvideo_build_patch)" "${PIN_FFMPEG_DAV1D_MAKEFILE_BLOB:-$PIN_MAKEFILE_IN_BLOB}")
+  fi
+  if [[ -n "${PIN_FFMPEG_DAV1D_PATCH_SHA256:-}" ]]; then
+    peel+=("$(pinned_ge_dav1d_build_patch)" "$PIN_MAKEFILE_IN_BLOB")
+  fi
+  set -- ${peel[@]+"${peel[@]}"}
+  while (($#)); do
+    patch="$1" expected="$2"
+    shift 2
+    pinned_ge_git -C "$chain_dir" apply --reverse --whitespace=error-all -- "$patch" \
+      || pinned_ge_fail "FFmpeg build module cannot be peeled from the prepared Makefile: $patch" || return 1
+    [[ "$(pinned_ge_git -C "$chain_dir" hash-object --no-filters -- Makefile.in)" == "$expected" ]] \
+      || pinned_ge_fail "Makefile without $(basename -- "$patch") differs from its pinned preimage" || return 1
+  done
+  [[ "$(pinned_ge_git -C "$chain_dir" hash-object --no-filters -- Makefile.in)" == "$PIN_MAKEFILE_IN_BLOB" ]] \
+    || pinned_ge_fail "the FFmpeg module chain does not peel back to GE's Makefile.in" || return 1
+  [[ "$(pinned_ge_state_value "$state_file" ffmpeg_crypto_module)" == absent \
+      && "$(grep -c -P '^ffmpeg_crypto_build_' "$state_file" || true)" == 0 ]] \
+    || pinned_ge_fail "prepared-state FFmpeg crypto-module provenance is inconsistent" || return 1
+  if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+    [[ "$(pinned_ge_state_value "$state_file" ffmpeg_ge_extra_protocols)" == "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS" ]] \
+      || pinned_ge_fail "prepared-state FFmpeg GE extra protocols differ from the pin" || return 1
+  else
+    [[ "$(grep -c -P '^ffmpeg_ge_extra_protocols\t' "$state_file" || true)" == 0 ]] \
+      || pinned_ge_fail "prepared state records GE extra FFmpeg protocols the pin does not declare" || return 1
+  fi
 )
 
 pinned_ge_patch_overlap_manifest_path() {
@@ -3477,6 +3497,47 @@ EOF
     || return 1
 }
 
+# Version 6 invocations repeat the prepared FFmpeg records. Never accept
+# two missing values as a match. GE 11-19 enables the protocol itself.
+pinned_ge_require_matching_ffmpeg_state() {
+  local invocation="$1" prepared="$2" file key expected actual
+  local IFS=' '
+  local -a keys=(ffmpeg_security_fix_commits ffmpeg_security_series_sha256
+    ffmpeg_security_series_digest ffmpeg_security_patch_audit_sha256
+    ffmpeg_source_audit_sha256 ffmpeg_repo_state_sha256
+    ffmpeg_security_magicyuv_blob ffmpeg_security_tls_version_blob)
+
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    keys+=(ffmpeg_crypto_module)
+    [[ -z "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]] || keys+=(ffmpeg_ge_extra_protocols)
+  else
+    keys+=(ffmpeg_crypto_build_origin ffmpeg_crypto_build_patch_sha256
+      ffmpeg_crypto_build_series_sha256 ffmpeg_crypto_build_series_digest
+      ffmpeg_crypto_build_audit_sha256 ffmpeg_crypto_build_makefile_blob)
+  fi
+
+  for file in "$prepared" "$invocation"; do
+    [[ -f "$file" && ! -L "$file" ]] || pinned_ge_fail "invalid FFmpeg state file" || return 1
+    awk -F '\t' -v keys="${keys[*]}" '
+      BEGIN { n = split(keys, list, " "); for (i = 1; i <= n; i++) allowed[list[i]] = 1 }
+      $1 in allowed { if (NF != 2 || $2 == "") exit 1; next }
+      /^ffmpeg_crypto_build_/ || $1 == "ffmpeg_crypto_module" || $1 == "ffmpeg_ge_extra_protocols" { exit 1 }
+    ' "$file" || pinned_ge_fail "unexpected or malformed FFmpeg provenance in $file" || return 1
+  done
+  for key in "${keys[@]}"; do
+    expected="$(pinned_ge_state_value "$prepared" "$key")" || return 1
+    actual="$(pinned_ge_state_value "$invocation" "$key")" || return 1
+    [[ "$actual" == "$expected" ]] || pinned_ge_fail "FFmpeg invocation differs for $key" || return 1
+    case "$key" in
+      ffmpeg_crypto_module)
+        [[ "$expected" == absent ]] || pinned_ge_fail "unexpected FFmpeg module marker" || return 1 ;;
+      ffmpeg_ge_extra_protocols)
+        [[ "$expected" == "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS" ]] \
+          || pinned_ge_fail "FFmpeg protocols differ from the pin" || return 1 ;;
+    esac
+  done
+}
+
 pinned_ge_require_resume_invocation() {
   local source="$1" build="$2" state_dir="$3" cache_home="$4"
   local invocation="$5" prepared_state="$6" jobs="$7" make_jobs="$8"
@@ -3593,38 +3654,9 @@ ge_patch_overlap_declared_target_blob	$(pinned_ge_state_value "$prepared_state" 
 ge_patch_overlap_residual_diff_sha256	$(pinned_ge_state_value "$prepared_state" ge_patch_overlap_residual_diff_sha256)
 EOF
   fi
-  if pinned_ge_dxvk_legacy_enabled; then
-    # Dual DXVK: a resumed build must carry the same legacy-source provenance.
-    while IFS=$'\t' read -r key expected; do
-      [[ -n "$key" ]] || continue
-      [[ "$(pinned_ge_state_value "$invocation" "$key")" == "$expected" ]] \
-        || pinned_ge_fail "resume legacy DXVK provenance differs for $key" \
-        || return 1
-    done < <(pinned_ge_dxvk_legacy_records \
-      "$(pinned_ge_state_value "$prepared_state" dxvk_legacy_source_sha256)")
-  fi
   if [[ "$version" == 6 ]]; then
     pinned_ge_require_ffmpeg_playback_state "$invocation" || return 1
-    while IFS=$'\t' read -r key expected; do
-      [[ "$(pinned_ge_state_value "$invocation" "$key")" == "$expected" ]] \
-        || pinned_ge_fail "resume invocation $key differs from this request" \
-        || return 1
-    done <<EOF
-ffmpeg_security_fix_commits	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_fix_commits)
-ffmpeg_security_series_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_series_sha256)
-ffmpeg_security_series_digest	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_series_digest)
-ffmpeg_security_patch_audit_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_patch_audit_sha256)
-ffmpeg_source_audit_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_source_audit_sha256)
-ffmpeg_repo_state_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_repo_state_sha256)
-ffmpeg_security_magicyuv_blob	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_magicyuv_blob)
-ffmpeg_security_tls_version_blob	$(pinned_ge_state_value "$prepared_state" ffmpeg_security_tls_version_blob)
-ffmpeg_crypto_build_origin	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_origin)
-ffmpeg_crypto_build_patch_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_patch_sha256)
-ffmpeg_crypto_build_series_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_series_sha256)
-ffmpeg_crypto_build_series_digest	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_series_digest)
-ffmpeg_crypto_build_audit_sha256	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_audit_sha256)
-ffmpeg_crypto_build_makefile_blob	$(pinned_ge_state_value "$prepared_state" ffmpeg_crypto_build_makefile_blob)
-EOF
+    pinned_ge_require_matching_ffmpeg_state "$invocation" "$prepared_state" || return 1
   fi
   if [[ "$version" == 5 || "$version" == 6 ]]; then
     [[ "$(pinned_ge_state_value "$invocation" steamrt_image_id)" \

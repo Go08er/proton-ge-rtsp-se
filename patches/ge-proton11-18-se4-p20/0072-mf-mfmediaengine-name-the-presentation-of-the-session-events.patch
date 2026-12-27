@@ -1,0 +1,281 @@
+Subject: [SE4-P13] mf, mfmediaengine: the session names the presentation of its events, the engine ignores those of a replaced source
+
+The media session reports what happened to its presentation (a Start, a Pause,
+the end, a rate change, a scrub sample) in events that say nothing about which
+presentation they are about. When the media engine replaces its source, the
+events of the old presentation that were already on their way are handled after
+the new source is the current one, and the engine can only guess from its own
+flags whether they belong to it. The guesses had holes:
+
+ - a Pause of the old source, handled while the new source was scrubbing, set
+   the rate of a presentation that had not started, and the new source never
+   ended;
+ - the scrub sample of the old source made the engine pause the session after
+   the new topology was set, and the Start of the new source queued behind that
+   Pause never ran;
+ - a Start or an End of the old source was taken for the new source's.
+
+The session now puts the ID of the topology of the presentation an event is
+about into MESessionStarted, MESessionPaused, MESessionStopped, MESessionEnded,
+MESessionRateChanged and MESessionScrubSampleComplete, as the UINT64 attribute
+MF_WINE_SESSION_EVENT_TOPOLOGY_ID (a Wine-private GUID, defined in both
+modules). It is the ID the engine already records for the topology it sets, and
+that the ready-topology event is matched by. The attribute changes no behaviour
+of the session; an application that enumerates the attributes of these events
+sees it. The ID is kept when a presentation is cleared, so the event that
+completes a command the clearing cancelled names the presentation it cancelled.
+
+The engine ignores such an event when its ID is not the installed
+presentation's, or when the installed presentation belongs to a source that has
+been replaced. An event without the attribute is taken as the current one, so
+an event that does not carry it is never dropped. The pause of the old source
+is not ignored altogether: the application's Pause() of the new source is
+carried out by the session before the new topology is set, so it is reported as
+the old presentation's. It still completes the pending pause (and the pause
+state), but it ends no scrub and starts nothing.
+
+Ignoring the events of the replaced source takes away an effect they had by
+accident. A scrub holds the session (its clock) at rate 0 until the engine
+restores the default rate when the scrub's Pause completes; when SetSource()
+replaced the source in the middle of a scrub, that end was an event of the
+old source, which the engine used to take for the new source's and so
+restored the rate. The new source's own scrub then started from the default
+rate. With the event ignored the session stayed at rate 0, the new source's
+rate-0 request found nothing to change, no scrub sample was produced, and the
+source played to its end with PLAYING never raised. SetSource() therefore
+restores the default rate itself when the old source was scrubbing, and
+clears FLAGS_ENGINE_PAUSE_PENDING and FLAGS_ENGINE_SCRUBBING, which belong to
+the old source (the load handler of the new source sets SCRUBBING when it
+starts scrubbing, and Pause() sets PAUSE_PENDING).
+
+This applies on top of the patches that make the engine ignore the
+notifications of a replaced source, the status of a failed Started, and the
+clock of a stopped session.
+
+Rebased to the P9 series order, no content change.
+
+Rebased onto the series without 0046. The dlls/mf/session.c part is unchanged. In
+dlls/mfmediaengine/main.c the four early exits added to the MESessionEnded,
+MESessionRateChanged, MESessionScrubSampleComplete and MESessionPaused handlers release
+the engine lock with LeaveCriticalSection(), since 0046's media_engine_unlock() no
+longer exists; every other added or removed line is the same, and only the context and
+the line numbers differ.
+
+---
+diff --git a/dlls/mf/session.c b/dlls/mf/session.c
+--- a/dlls/mf/session.c
++++ b/dlls/mf/session.c
+@@ -276,6 +276,10 @@ struct media_session
+     struct
+     {
+         IMFTopology *current_topology;
++        /* ID of the topology the presentation was set from: the events of the session that the engine reacts to say which
++         * presentation they are about (MF_WINE_SESSION_EVENT_TOPOLOGY_ID). Kept after the presentation is cleared, so that the
++         * events that complete a command the clearing cancelled still name it. */
++        TOPOID topology_id;
+         MF_TOPOSTATUS topo_status;
+         MFTIME clock_stop_time;
+         unsigned int flags;
+@@ -1021,6 +1025,35 @@ static struct topo_node *session_get_topo_node_output(const struct media_session
+     return down_node;
+ }
+ 
++/* Wine-private attribute of MESessionStarted, MESessionPaused, MESessionStopped, MESessionEnded, MESessionRateChanged and
++ * MESessionScrubSampleComplete: the ID of the topology of the presentation the event is about. It changes no behaviour of
++ * the session; the media engine uses it to tell the events of a source it has replaced from those of the current one. An
++ * application that enumerates the attributes of these events will see it. */
++static const GUID MF_WINE_SESSION_EVENT_TOPOLOGY_ID =
++        {0x8c9b3f2a, 0x5e41, 0x4d7a, {0x9a, 0x6b, 0x1f, 0x0c, 0x7e, 0x5d, 0x2b, 0x93}};
++
++static void session_stamp_event(struct media_session *session, IMFMediaEvent *event)
++{
++    if (session->presentation.topology_id)
++        IMFMediaEvent_SetUINT64(event, &MF_WINE_SESSION_EVENT_TOPOLOGY_ID, session->presentation.topology_id);
++}
++
++static void session_queue_event(struct media_session *session, MediaEventType type, HRESULT status, const PROPVARIANT *param)
++{
++    IMFMediaEvent *event;
++
++    if (session->presentation.topology_id && (type == MESessionStarted || type == MESessionPaused || type == MESessionStopped
++            || type == MESessionEnded || type == MESessionRateChanged || type == MESessionScrubSampleComplete)
++            && SUCCEEDED(MFCreateMediaEvent(type, &GUID_NULL, status, param, &event)))
++    {
++        session_stamp_event(session, event);
++        IMFMediaEventQueue_QueueEvent(session->event_queue, event);
++        IMFMediaEvent_Release(event);
++        return;
++    }
++    IMFMediaEventQueue_QueueEventParamVar(session->event_queue, type, &GUID_NULL, status, param);
++}
++
+ static void session_command_complete(struct media_session *session)
+ {
+     struct session_op *op;
+@@ -1041,7 +1074,7 @@ static void session_command_complete(struct media_session *session)
+ static void session_command_complete_with_event(struct media_session *session, MediaEventType event,
+         HRESULT status, const PROPVARIANT *param)
+ {
+-    IMFMediaEventQueue_QueueEventParamVar(session->event_queue, event, &GUID_NULL, status, param);
++    session_queue_event(session, event, status, param);
+     session_command_complete(session);
+ }
+ 
+@@ -1420,6 +1453,7 @@ static void session_set_started(struct media_session *session)
+     if (SUCCEEDED(MFCreateMediaEvent(MESessionStarted, &GUID_NULL, S_OK, NULL, &event)))
+     {
+         IMFMediaEvent_SetUINT64(event, &MF_EVENT_PRESENTATION_TIME_OFFSET, 0);
++        session_stamp_event(session, event);
+         IMFMediaEventQueue_QueueEvent(session->event_queue, event);
+         IMFMediaEvent_Release(event);
+     }
+@@ -1517,6 +1551,7 @@ static void session_set_stopped(struct media_session *session, MediaEventType ev
+     if (SUCCEEDED(MFCreateMediaEvent(event_type, &GUID_NULL, status, NULL, &event)))
+     {
+         IMFMediaEvent_SetUINT64(event, &MF_SESSION_APPROX_EVENT_OCCURRENCE_TIME, session->presentation.clock_stop_time);
++        session_stamp_event(session, event);
+         IMFMediaEventQueue_QueueEvent(session->event_queue, event);
+         IMFMediaEvent_Release(event);
+     }
+@@ -1836,8 +1871,7 @@ static void session_complete_rate_change(struct media_session *session)
+     param.vt = VT_R4;
+     param.fltVal = session->presentation.rate;
+ 
+-    IMFMediaEventQueue_QueueEventParamVar(session->event_queue, MESessionRateChanged, &GUID_NULL, hr,
+-            SUCCEEDED(hr) ? &param : NULL);
++    session_queue_event(session, MESessionRateChanged, hr, SUCCEEDED(hr) ? &param : NULL);
+     session_command_complete(session);
+ }
+ 
+@@ -2285,6 +2319,9 @@ static HRESULT session_set_current_topology(struct media_session *session, IMFTo
+         return hr;
+     }
+ 
++    session->presentation.topology_id = 0;
++    IMFTopology_GetTopologyID(topology, &session->presentation.topology_id);
++
+     if (FAILED(hr = session_collect_nodes(session)))
+         return hr;
+ 
+@@ -4797,7 +4834,7 @@ static void session_sink_stream_scrub_complete(struct media_session *session, IM
+     if (session->presentation.flags & SESSION_FLAG_SOURCES_SUBSCRIBED &&
+             session_nodes_is_mask_set(session, MF_TOPOLOGY_OUTPUT_NODE, TOPO_NODE_SCRUB_SAMPLE_COMPLETE))
+     {
+-        IMFMediaEventQueue_QueueEventParamVar(session->event_queue, MESessionScrubSampleComplete, &GUID_NULL, S_OK, NULL);
++        session_queue_event(session, MESessionScrubSampleComplete, S_OK, NULL);
+         session_nodes_unset_mask(session, MF_TOPOLOGY_OUTPUT_NODE, TOPO_NODE_SCRUB_SAMPLE_COMPLETE);
+     }
+ }
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -1080,6 +1080,22 @@ static BOOL media_engine_handle_ended(st
+     return TRUE;
+ }
+ 
++/* Wine-private attribute of the events of the media session: the ID of the topology of the presentation the event is about
++ * (dlls/mf/session.c). An event of a presentation other than the installed one, or of an installed presentation whose source
++ * has been replaced, is about a source that is not the current one. An event without the attribute is taken as current. */
++static const GUID MF_WINE_SESSION_EVENT_TOPOLOGY_ID =
++        {0x8c9b3f2a, 0x5e41, 0x4d7a, {0x9a, 0x6b, 0x1f, 0x0c, 0x7e, 0x5d, 0x2b, 0x93}};
++
++/* Called with the engine lock held. */
++static BOOL media_engine_session_event_is_stale(struct media_engine *engine, IMFMediaEvent *event)
++{
++    UINT64 id;
++
++    if (FAILED(IMFMediaEvent_GetUINT64(event, &MF_WINE_SESSION_EVENT_TOPOLOGY_ID, &id)))
++        return FALSE;
++    return id != engine->presentation.topology_id || !media_engine_source_is_current(engine, engine->presentation.generation);
++}
++
+ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct media_engine *engine = impl_from_session_events_IMFAsyncCallback(iface);
+@@ -1238,6 +1254,11 @@ buffering_done:
+             if (FAILED(IMFMediaEvent_GetStatus(event, &started_status)))
+                 started_status = S_OK;
+             EnterCriticalSection(&engine->cs);
++            if (media_engine_session_event_is_stale(engine, event))
++            {
++                TRACE("Ignoring start of a replaced source.\n");
++                goto started_done;
++            }
+             generation = engine->source_generation;
+             if (engine->flags & FLAGS_ENGINE_SEEKING)
+             {
+@@ -1286,6 +1307,12 @@ started_done:
+         }
+         case MESessionEnded:
+             EnterCriticalSection(&engine->cs);
++            if (media_engine_session_event_is_stale(engine, event))
++            {
++                TRACE("Ignoring end of a replaced source.\n");
++                LeaveCriticalSection(&engine->cs);
++                break;
++            }
+             /* The ended state belongs to the run that ended; a new position request clears it, and an end that
+              * arrives while a new position is pending is stale: it must not set the state. It still ends
+              * buffering, as handling an end does. */
+@@ -1394,6 +1421,11 @@ started_done:
+         case MESessionRateChanged:
+ 
+             EnterCriticalSection(&engine->cs);
++            if (media_engine_session_event_is_stale(engine, event))
++            {
++                LeaveCriticalSection(&engine->cs);
++                break;
++            }
+             if (engine->flags & FLAGS_ENGINE_SCRUBBING &&
+                     IMFMediaEvent_GetValue(event, &rate) == S_OK &&
+                     rate.vt == VT_R4)
+@@ -1433,6 +1465,11 @@ started_done:
+         case MESessionScrubSampleComplete:
+ 
+             EnterCriticalSection(&engine->cs);
++            if (media_engine_session_event_is_stale(engine, event))
++            {
++                LeaveCriticalSection(&engine->cs);
++                break;
++            }
+             if ((engine->flags & FLAGS_ENGINE_SCRUBBING)
+                     && !(engine->flags & FLAGS_ENGINE_PAUSE_PENDING)
+                     && FAILED(hr = IMFMediaSession_Pause(engine->session)))
+@@ -1442,10 +1479,20 @@ started_done:
+ 
+         case MESessionPaused:
+         {
+-            BOOL scrubbing;
++            BOOL scrubbing, stale;
+ 
+             EnterCriticalSection(&engine->cs);
+-            scrubbing = !!(engine->flags & FLAGS_ENGINE_SCRUBBING);
++            /* The pause of a replaced source ends no scrub and starts nothing. A pause the application asked of the new
++             * source is carried out by the session before the new topology is set, so it is reported as the old one's:
++             * it still completes the pending pause, but only that. */
++            stale = media_engine_session_event_is_stale(engine, event);
++            if (stale && (engine->flags & FLAGS_ENGINE_PAUSE_PENDING) && engine->playback_requested)
++            {
++                media_engine_set_flag(engine, FLAGS_ENGINE_PAUSE_PENDING, FALSE);
++                LeaveCriticalSection(&engine->cs);
++                break;
++            }
++            scrubbing = !stale && !!(engine->flags & FLAGS_ENGINE_SCRUBBING);
+             if (scrubbing)
+                 media_engine_set_rate(engine, FALSE, engine->default_playback_rate);
+ 
+@@ -2361,8 +2408,13 @@ static HRESULT media_engine_set_source(s
+     engine->presentation.start_position.vt = VT_I8;
+     engine->presentation.start_position.hVal.QuadPart = 0;
+     video_frame_sink_reset(engine->presentation.frame_sink);
++    /* A scrub of the replaced source holds the session at rate 0 until its own end restores the default rate. That end is an
++     * event of the replaced source and is ignored from now on, so restore the rate here: the new source starts its own scrub,
++     * which sets rate 0 again, from the default rate. */
++    if (engine->flags & FLAGS_ENGINE_SCRUBBING)
++        media_engine_set_rate(engine, FALSE, engine->default_playback_rate);
+     media_engine_set_flag(engine, FLAGS_ENGINE_FIRST_FRAME | FLAGS_ENGINE_IS_ENDED | FLAGS_ENGINE_WAITING
+-            | FLAGS_ENGINE_SEEKING, FALSE);
++            | FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_PAUSE_PENDING | FLAGS_ENGINE_SCRUBBING, FALSE);
+     media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED, !start_pending);
+     media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, start_pending);
+     if (url || bytestream)

@@ -1,0 +1,1894 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] winedmo: keep streams on one timeline, open one HLS variant and play RTMP
+
+Seeking:
+
+- On an ASF file whose video starts later than its audio, a seek moved
+  the video back to 0 while the audio kept its own times, so the two
+  stayed apart. Audio and video now share their bases at a seek, and the
+  bases are decided from the start of the file before the first seek.
+- The source now says when the times of its streams share one clock, on
+  the presentation descriptor or on the event of the seek, so that the
+  source reader can rely on it.
+- Two seeks in a row to the same place in raw MPEG video scanned the
+  stream from its start twice. The second one now uses the first scan.
+- When a VC-1 stream started again on a decoder that was not flushed, the
+  decoder took the step in time for a wrong time and corrected it away.
+  The first input after such a start is now marked.
+
+HLS playlists with several variants:
+
+- Every variant and rendition was opened and read, and the video of one
+  could come with the audio of another. For a source opened by URL, one
+  variant is now chosen: AAC or MP3 audio, then the most lines up to
+  1080, then H.264, then the higher bitrate. The other child playlists
+  are not opened when the list is clear enough to decide that in advance.
+  PROTON_HLS_UNCAP=1 takes the limit of 1080 lines away. Byte streams
+  given by the application are read as before.
+
+RTMP:
+
+- rtmp: and rtmps: URLs could not be opened. They are now registered and
+  played through FFmpeg, with only the rtmp, rtmps, tcp and tls
+  protocols allowed. For rtmps the server's certificate must be trusted
+  and match its name. Waits for the server are limited in time, and a
+  shutdown ends them. What the server sent before it dropped the
+  connection is still played, then the error is reported. A clean close
+  is the normal end of the stream, which needs the FFmpeg option
+  rtmp_eof_on_close.
+
+Reading and shutdown:
+
+- At the end of a file only the selected streams were marked as ended.
+  One that was selected afterwards, without a seek, waited for ever. All
+  streams are now marked.
+- A client that waited for the answer to a Pause or Stop, or for the stop
+  after the end of the presentation, was never called when the source was
+  shut down. It is now called and gets MF_E_SHUTDOWN, as after a Start.
+
+The new trace channel mediaphase logs the phases of an open and a close,
+as numbers and fixed names, without URLs.
+
+The mforigin.h and winedmo.h headers get the flags and attributes that
+the patches after this one use.
+
+---
+diff --git a/dlls/winedmo/main.c b/dlls/winedmo/main.c
+index 7f86027a8c5f65fee94768bf28689e592aa993e2..0852938a613a6fabfa55c5f33ee974c76dbae557 100644
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -444,8 +444,8 @@ NTSTATUS CDECL winedmo_demuxer_check( const char *mime_type )
+     return status;
+ }
+ 
+-NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *stream, UINT64 stream_size, INT64 *duration,
+-                                       UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer )
++NTSTATUS winedmo_demuxer_create_source( const WCHAR *url, struct winedmo_stream *stream, UINT64 stream_size, INT64 *duration,
++                                        UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer, BOOL url_owned )
+ {
+     struct demuxer_create_params params = {0};
+     char *tmp = NULL;
+@@ -456,6 +456,7 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
+            stream, stream_size, mime_type, demuxer );
+ 
+     if (!(params.context = stream_context_create( stream, stream_size ))) return STATUS_NO_MEMORY;
++    if (url_owned) params.flags = DEMUXER_CREATE_URL_OWNED;
+ 
+     if (url && (len = WideCharToMultiByte( CP_ACP, 0, url, -1, NULL, 0, NULL, NULL )) && (tmp = malloc( len )))
+     {
+@@ -481,6 +482,12 @@ NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *
+     return STATUS_SUCCESS;
+ }
+ 
++NTSTATUS CDECL winedmo_demuxer_create( const WCHAR *url, struct winedmo_stream *stream, UINT64 stream_size, INT64 *duration,
++                                       UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer )
++{
++    return winedmo_demuxer_create_source( url, stream, stream_size, duration, stream_count, mime_type, demuxer, FALSE );
++}
++
+ NTSTATUS CDECL winedmo_demuxer_destroy( struct winedmo_demuxer *demuxer )
+ {
+     struct demuxer_destroy_params params = {.demuxer = *demuxer};
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+index 83bdc543f76fbd39d4735b847371d1aed001cfd7..e65552385a866c8ba2f759791a3a0a2a52bd36ab 100644
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -30,6 +30,7 @@
+ #include "wine/list.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
++WINE_DECLARE_DEBUG_CHANNEL(mediaphase);
+ 
+ /* ========================================================================
+  * object_context — carries state through async BeginCreateObject
+@@ -45,6 +46,7 @@ struct object_context
+     UINT64 file_size;
+     UINT64 stream_offset;
+     WCHAR *url;
++    BOOL url_owned; /* created by the scheme handler: the URL alone is the source */
+ };
+ 
+ static struct object_context *impl_from_IUnknown(IUnknown *iface)
+@@ -381,7 +383,7 @@ struct media_source
+     ULONGLONG buffering_poll;
+     LONGLONG buffering_last_time;
+     LONG buffering, buffering_poll_busy;
+-    BOOL buffering_network, read_ahead;
++    BOOL buffering_network, read_ahead, rtmp;
+     BOOL live_enabled;
+     UINT live_level, live_stutters;
+     ULONGLONG live_holds[7], live_hold, live_quiet;
+@@ -399,6 +401,8 @@ struct media_source
+     CRITICAL_SECTION demux_error_cs;
+     CONDITION_VARIABLE work_cv;
+     LONG pending_work_items;
++    BOOL shutdown_notice;   /* a control command failed during shutdown */
++    LONG events_closed;
+ 
+     UINT64 file_size;
+     UINT64 stream_offset;
+@@ -406,6 +410,7 @@ struct media_source
+     bool has_duration;
+     bool seekable;
+     bool finite_input; /* WINEDMO_DEMUXER_FLAG_FINITE: reading on reaches end of file */
++    bool shared_clock; /* WINEDMO_DEMUXER_FLAG_SHARED_CLOCK, as it was at open */
+     struct wine_mf_presentation_origin origin;
+ 
+     struct winedmo_demuxer demuxer;
+@@ -1249,8 +1254,9 @@ static BOOL media_source_queue_demux_error(struct media_source *source, HRESULT
+ static HRESULT media_source_start(struct media_source *source, IMFPresentationDescriptor *descriptor,
+         GUID *format, PROPVARIANT *position, BOOL *error_queued)
+ {
+-    BOOL starting = source->state == SOURCE_STOPPED, seek_message;
++    BOOL starting = source->state == SOURCE_STOPPED, seek_message, shared_clock = FALSE;
+     IMFStreamDescriptor **descriptors;
++    IMFMediaEvent *event;
+     LONG error_event_generation;
+     NTSTATUS status = STATUS_SUCCESS;
+     DWORD i, count;
+@@ -1362,6 +1368,15 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+                 source->demux_seek_pending = true;
+                 LeaveCriticalSection(&source->cs);
+                 status = winedmo_demuxer_seek(source->demuxer, position->hVal.QuadPart);
++                if (!status)
++                {
++                    UINT32 demuxer_flags;
++
++                    /* The seek's event says what the presentation descriptor could not. */
++                    shared_clock = !source->shared_clock
++                            && !winedmo_demuxer_get_flags(source->demuxer, &demuxer_flags)
++                            && (demuxer_flags & WINEDMO_DEMUXER_FLAG_SHARED_CLOCK);
++                }
+                 EnterCriticalSection(&source->cs);
+                 source->demux_seek_pending = false;
+                 WakeAllConditionVariable(&source->work_cv);
+@@ -1498,8 +1513,19 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+     for (i = 0; i < source->stream_count; i++)
+         flush_token_queue(source->streams[i], source->streams[i]->active);
+ 
+-    hr = IMFMediaEventQueue_QueueEventParamVar(source->event_queue,
+-            seek_message ? MESourceSeeked : MESourceStarted, &GUID_NULL, S_OK, position);
++    /* The reader keeps the streams' times through a later selection change when the seek says
++     * that they are the source's own. */
++    if (!shared_clock)
++        hr = IMFMediaEventQueue_QueueEventParamVar(source->event_queue,
++                seek_message ? MESourceSeeked : MESourceStarted, &GUID_NULL, S_OK, position);
++    else if (SUCCEEDED(hr = MFCreateMediaEvent(seek_message ? MESourceSeeked : MESourceStarted,
++            &GUID_NULL, S_OK, position, &event)))
++    {
++        if (FAILED(IMFMediaEvent_SetUINT32(event, &MF_WINE_EVENT_SEEK_STREAMS_TIMELINE, 1)))
++            WARN("Failed to mark the seek's event, its timeline is not confirmed.\n");
++        hr = IMFMediaEventQueue_QueueEvent(source->event_queue, event);
++        IMFMediaEvent_Release(event);
++    }
+     LeaveCriticalSection(&source->demux_error_cs);
+     return hr;
+ }
+@@ -1956,7 +1982,9 @@ static DWORD CALLBACK source_demux_thread(void *arg)
+         {
+             HRESULT error = media_source_error_from_demux_status(status);
+ 
+-            if (status == STATUS_DATA_ERROR && media_source_defer_demux_error(source, read_epoch, error))
++            /* An RTMP server often ends a stream by dropping the connection: play what it has sent before that. */
++            if ((status == STATUS_DATA_ERROR || (status == STATUS_CONNECTION_DISCONNECTED && source->rtmp))
++                    && media_source_defer_demux_error(source, read_epoch, error))
+             {
+                 LeaveCriticalSection(&source->demuxer_cs);
+                 IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
+@@ -1980,7 +2008,12 @@ static DWORD CALLBACK source_demux_thread(void *arg)
+         {
+             IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
+ 
+-            /* Real EOF: signal EOS to all active streams. */
++            /* Real EOF: mark every stream, not only the active ones.  The
++             * demuxer stays idle until a start with a position, so a stream
++             * selected by a later start without one would otherwise
++             * wait for a packet that never comes.  Inactive streams are
++             * skipped by the queue checks, so the mark only matters once
++             * the stream is active again. */
+             TRACE("Demuxer reached end of file.\n");
+             source->demux_eof = TRUE;
+             if (read_epoch != media_source_get_demux_transition(source))
+@@ -1992,7 +2025,7 @@ static DWORD CALLBACK source_demux_thread(void *arg)
+             {
+                 struct media_stream *s = source->streams[i];
+                 EnterCriticalSection(&s->queue_cs);
+-                if (read_epoch == media_source_get_demux_transition(source) && s->active)
++                if (read_epoch == media_source_get_demux_transition(source))
+                 {
+                     s->eos = TRUE;
+                     s->eos_epoch = read_epoch;
+@@ -2088,6 +2121,7 @@ static DWORD CALLBACK source_demux_thread(void *arg)
+     }
+ 
+     TRACE("Demux thread stopping for source %p.\n", source);
++    TRACE_(mediaphase)("demux-exit source=%p\n", source);
+     return 0;
+ }
+ 
+@@ -2130,7 +2164,7 @@ static HRESULT WINAPI source_async_commands_Invoke(IMFAsyncCallback *iface, IMFA
+             if (FAILED(hr = media_source_start(source, descriptor, &format, &position, &error_queued)))
+             {
+                 WARN("Failed to start source %p, hr %#lx\n", source, hr);
+-                if (!error_queued)
++                if (!error_queued && source->state != SOURCE_SHUTDOWN)
+                     IMFMediaEventQueue_QueueEventParamVar(source->event_queue, MEError,
+                             &GUID_NULL, hr, NULL);
+             }
+@@ -2165,6 +2199,11 @@ static HRESULT WINAPI source_async_commands_Invoke(IMFAsyncCallback *iface, IMFA
+         }
+     }
+ 
++    /* A Start, Pause or Stop failed while the source was shut down; a subscriber may
++     * still wait for its answer. */
++    if (command->op != SOURCE_ASYNC_REQUEST_SAMPLE && FAILED(hr) && source->state == SOURCE_SHUTDOWN)
++        source->shutdown_notice = TRUE;
++
+     LeaveCriticalSection(&source->cs);
+ 
+     IUnknown_Release(state);
+@@ -2847,6 +2886,8 @@ static HRESULT WINAPI media_source_EndGetEvent(IMFMediaSource *iface, IMFAsyncRe
+ 
+     TRACE("%p, %p, %p.\n", iface, result, event);
+ 
++    if (InterlockedCompareExchange(&source->events_closed, 0, 0))
++        return MF_E_SHUTDOWN;
+     return IMFMediaEventQueue_EndGetEvent(source->event_queue, result, event);
+ }
+ 
+@@ -2875,7 +2916,7 @@ static HRESULT WINAPI media_source_GetCharacteristics(IMFMediaSource *iface, DWO
+     {
+         *characteristics = MFMEDIASOURCE_CAN_PAUSE;
+         if (source->seekable) *characteristics |= MFMEDIASOURCE_CAN_SEEK;
+-        /* A network source without a duration is live (live HLS, RTSP(S), Icecast, MJPEG). */
++        /* A network source without a duration is live (live HLS, RTSP(S), RTMP(S), Icecast, MJPEG). */
+         if (source->buffering_network && !source->has_duration) *characteristics |= MFMEDIASOURCE_IS_LIVE;
+     }
+ 
+@@ -2907,6 +2948,9 @@ static HRESULT WINAPI media_source_CreatePresentationDescriptor(IMFMediaSource *
+         if (FAILED(hr = IMFPresentationDescriptor_SetBlob(*descriptor, &MF_WINE_PD_PRESENTATION_ORIGIN,
+                 (const BYTE *)&source->origin, sizeof(source->origin))))
+             WARN("Failed to set presentation origin, hr %#lx.\n", hr);
++        if (source->shared_clock
++                && FAILED(hr = IMFPresentationDescriptor_SetUINT32(*descriptor, &MF_WINE_PD_SHARED_CLOCK, 1)))
++            WARN("Failed to set shared clock, hr %#lx.\n", hr);
+ 
+         /* Not 'active': streams stay inactive until Start so that the demux
+          * thread idles, and Stop or a failed seek deactivates them. */
+@@ -3015,6 +3059,7 @@ static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
+     struct media_source *source = impl_from_IMFMediaSource(iface);
+     DWORD async_commands_queue, sample_requests_queue, periodic_key;
+     IMFPresentationClock *clock;
++    BOOL ended;
+     HRESULT hr;
+ 
+     TRACE("%p.\n", iface);
+@@ -3027,6 +3072,9 @@ static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
+         return MF_E_SHUTDOWN;
+     }
+ 
++    /* A running source that has queued its end and still holds a clock; a session may still be
++     * draining its sinks before it stops the source. */
++    ended = source->state == SOURCE_RUNNING && source->eop_queued && source->clock;
+     source->state = SOURCE_SHUTDOWN;
+     ++source->buffering_generation;
+     InterlockedExchange(&source->buffering, FALSE);
+@@ -3080,6 +3128,17 @@ static HRESULT WINAPI media_source_Shutdown(IMFMediaSource *iface)
+ 
+     winedmo_demuxer_destroy(&source->demuxer);
+ 
++    /* If either holds, wake a subscription that may still wait: for the answer to a control
++     * command that failed, or for the stop after an end of presentation.  EndGetEvent fails
++     * from now on, as it does once the queue is shut down, so a subscriber takes its own
++     * shutdown path.  A caller blocked in GetEvent can receive the error event. */
++    if (ended || source->shutdown_notice)
++    {
++        InterlockedExchange(&source->events_closed, TRUE);
++        IMFMediaEventQueue_QueueEventParamVar(source->event_queue, MEError,
++                &GUID_NULL, MF_E_SHUTDOWN, NULL);
++    }
++
+     IMFMediaEventQueue_Shutdown(source->event_queue);
+     IMFByteStream_Close(source->byte_stream);
+ 
+@@ -3176,10 +3235,13 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
+     object->rate = 1.0f;
+     object->seekable = true;
+     object->read_ahead = context->url && (!wcsnicmp(context->url, L"http://", 7) || !wcsnicmp(context->url, L"https://", 8));
++    object->rtmp = context->url && context->url_owned
++            && (!wcsnicmp(context->url, L"rtmp://", 7) || !wcsnicmp(context->url, L"rtmps://", 8));
+     object->buffering_network = object->read_ahead || (context->url &&
+             (!wcsnicmp(context->url, L"rtsp://", 7) || !wcsnicmp(context->url, L"rtspt://", 8)
+             || !wcsnicmp(context->url, L"rtspu://", 8)
+-            || !wcsnicmp(context->url, L"rtsps://", 8) || !wcsnicmp(context->url, L"rtspst://", 9)));
++            || !wcsnicmp(context->url, L"rtsps://", 8) || !wcsnicmp(context->url, L"rtspst://", 9)
++            || object->rtmp));
+     InitializeCriticalSectionEx(&object->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     object->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
+     InitializeCriticalSectionEx(&object->demuxer_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+@@ -3204,8 +3266,8 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
+ 
+     object->state = SOURCE_OPENING;
+ 
+-    status = winedmo_demuxer_create(context->url, &object->demuxer_stream.stream,
+-            object->file_size, &duration, &stream_count, mime_type, &object->demuxer);
++    status = winedmo_demuxer_create_source(context->url, &object->demuxer_stream.stream,
++            object->file_size, &duration, &stream_count, mime_type, &object->demuxer, context->url_owned);
+     if (status)
+     {
+         hr = HRESULT_FROM_NT(status);
+@@ -3214,6 +3276,7 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
+     if (!(status = winedmo_demuxer_get_flags(object->demuxer, &demuxer_flags)))
+         object->seekable = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_SEEKABLE);
+     object->finite_input = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_FINITE);
++    object->shared_clock = !!(demuxer_flags & WINEDMO_DEMUXER_FLAG_SHARED_CLOCK);
+     winedmo_demuxer_get_origin(object->demuxer, &object->origin);
+ 
+     if (duration > 0)
+@@ -3290,10 +3353,12 @@ static HRESULT media_source_create(struct object_context *context, IMFMediaSourc
+ 
+     *out = &object->IMFMediaSource_iface;
+     TRACE("Created IMFMediaSource %p\n", *out);
++    TRACE_(mediaphase)("source=%p demuxer=%#I64x\n", object, object->demuxer.handle);
+     return S_OK;
+ 
+ fail:
+     WARN("Failed to construct MFMediaSource, hr %#lx.\n", hr);
++    TRACE_(mediaphase)("source-failed hr=%#lx\n", hr);
+ 
+     if (object->demux_thread)
+     {
+@@ -3792,6 +3857,7 @@ static HRESULT WINAPI scheme_handler_BeginCreateObject(IMFSchemeHandler *iface,
+         return hr;
+     }
+     hr = object_context_create(flags, bytestream, url, -1, 0, result, &context);
++    if (SUCCEEDED(hr)) impl_from_IUnknown(context)->url_owned = TRUE;
+     IMFByteStream_Release(bytestream);
+     if (FAILED(hr))
+     {
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+index f108e881ae7ad277b97524b1390b55f1490df4a5..0aaae5620a13e50566e05cce67f9dabd30b0decb 100644
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -25,6 +25,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdlib.h>
+ #include <strings.h>
+ #include <unistd.h>
+ 
+@@ -38,11 +39,14 @@
+ #include <libavutil/time.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
++WINE_DECLARE_DEBUG_CHANNEL(mediaphase);
+ 
+ #define RTSP_OPEN_TIMEOUT_US INT64_C(30000000)
+ #define RTSP_IO_TIMEOUT_US   INT64_C(15000000)
+ /* A terminal close still tells an RTSP server to drop the session (TEARDOWN is one write with no reply wait); give it this long. */
+ #define RTSP_TEARDOWN_BUDGET_US INT64_C(5000)
++#define RTMP_OPEN_TIMEOUT_US INT64_C(30000000)
++#define RTMP_IO_TIMEOUT_US   INT64_C(15000000)
+ #define HLS_IO_TIMEOUT_US    INT64_C(30000000)
+ #define HTTP_OPEN_TIMEOUT_US INT64_C(30000000)
+ #define HTTP_IO_TIMEOUT_US   INT64_C(15000000)
+@@ -60,6 +64,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(dmo);
+ /* GE's protocol list for HTTP and HLS. It has no file protocol, so a remote
+  * playlist cannot open local files. */
+ #define HTTP_PROTOCOL_WHITELIST "http,https,tls,rtp,tcp,udp,crypto,httpproxy,data"
++#define RTMP_PROTOCOL_WHITELIST "rtmp,rtmps,tcp,tls"
+ 
+ static inline const char *debugstr_averr( int err )
+ {
+@@ -71,10 +76,14 @@ struct stream
+     AVBSFContext *filter;
+     AVCodecParameters *hevc_type; /* immutable published Annex B type across filter replacements */
+     BOOL warned_hevc_config;
++    BOOL unused_variant; /* suppressed by the HLS selection before media types were published */
+     BOOL eos;
+     BOOL vc1_asf_startcode_fallback;
+     INT64 timestamp_base;
+     BOOL timestamp_base_set;
++    INT64 start_base; /* the base decided from the stream's first packets */
++    BOOL start_base_set;
++    BOOL seeked_away; /* a seek away from the start since the open or the last seek to it */
+     INT64 last_pts;
+     INT64 next_pts;
+     INT64 final_last_pts;
+@@ -91,9 +100,12 @@ struct demuxer
+ {
+     AVFormatContext *ctx;
+     struct stream_context *stream_context;
++    UINT serial; /* identifies the demuxer in the mediaphase traces */
+     struct stream *streams;
+     UINT stream_count; /* allocated filters and published Windows streams */
+     INT64 duration;
++    struct hls_playlist *hls_playlist;
++    BOOL hls_probed;
+     INT64 hls_timestamp_base;
+     INT64 hls_offset; /* live HLS: shared offset of the latest re-anchoring */
+     UINT hls_epoch; /* counts the re-anchorings */
+@@ -101,12 +113,15 @@ struct demuxer
+     BOOL direct_url;
+     BOOL nonseekable;
+     BOOL finite_input; /* WINEDMO_DEMUXER_FLAG_FINITE, decided at open, see demuxer_input_is_finite() */
++    BOOL shared_clock; /* WINEDMO_DEMUXER_FLAG_SHARED_CLOCK, decided at open, on ASF by the last seek */
+     BOOL live_rtsp;
++    BOOL rtmp;
+     BOOL wallclock_timestamps;
+     INT64 wallclock_base;
+     INT64 wallclock_last;
+     BOOL require_avio_seek;
+     BOOL cancelled_read_pending_recovery;
++    UINT64 raw_seek_target, raw_seek_offset; /* raw MPEG video: the last scan, for the next seek only */
+     INT64 io_timeout;
+     int cancelled;
+     INT64 deadline;
+@@ -121,6 +136,7 @@ struct demuxer
+     struct stream *last_stream; /* last read packet stream */
+     UINT input_eofs;
+     UINT empty_input_packets;
++    BOOL at_start; /* no sample returned since the open or since a seek to 0 */
+ };
+ 
+ static struct demuxer *get_demuxer( struct winedmo_demuxer demuxer )
+@@ -310,6 +326,12 @@ static void normalize_stream_timestamps( struct stream *stream, struct sample *s
+              * later samples just because playback crosses the threshold. */
+             stream->timestamp_base = base > 2000000 ? base : 0;
+             stream->timestamp_base_set = TRUE;
++            /* Without a seek away from the start, this is the stream's first packet. */
++            if (!stream->seeked_away)
++            {
++                stream->start_base = stream->timestamp_base;
++                stream->start_base_set = TRUE;
++            }
+         }
+     }
+ 
+@@ -322,6 +344,53 @@ static void normalize_stream_timestamps( struct stream *stream, struct sample *s
+         sample->dts = max( 0, av_sat_sub64( sample->dts, stream->timestamp_base ) );
+ }
+ 
++/* Audio and video streams share their bases at a seek; cover art has no timed packets. */
++static BOOL stream_shares_base( const struct demuxer *demuxer, UINT index )
++{
++    const AVStream *stream = demuxer->ctx->streams[index];
++    enum AVMediaType type = stream->codecpar->codec_type;
++
++    if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) return FALSE;
++    return type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO;
++}
++
++enum seek_bases
++{
++    SEEK_BASES_KEEP_IDENTITY, /* an identity base stays, a nonzero one is decided again */
++    SEEK_BASES_IDENTITY,      /* every audio and video stream takes an identity base */
++    SEEK_BASES_DECIDE,        /* every audio and video stream decides its base again */
++};
++
++/* How a seek away from the start sets the audio and video bases. While one stream has an identity
++ * mapping, the others take one too: deciding again from the packets the seek lands on, a stream
++ * would count from there, apart from the others by about the seek position. A seek to before the
++ * first packet of a late video stream would give its frames times ahead of the seek position, so
++ * every stream decides again. Until a video stream's first packet is read, which case applies is
++ * not known: an identity base stays, a nonzero one is decided again. Setting the bases does not
++ * change the result. */
++static enum seek_bases get_seek_bases( const struct demuxer *demuxer, INT64 timestamp )
++{
++    BOOL identity = FALSE, unknown = FALSE;
++    UINT i;
++
++    for (i = 0; i < demuxer->stream_count; i++)
++    {
++        const struct stream *stream = demuxer->streams + i;
++
++        if (!stream_shares_base( demuxer, i )) continue;
++        if (demuxer->ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++        {
++            if (!stream->start_base_set) unknown = TRUE;
++            else if (timestamp < stream->start_base) return SEEK_BASES_DECIDE;
++        }
++        if ((stream->start_base_set && !stream->start_base)
++                || (stream->timestamp_base_set && !stream->timestamp_base))
++            identity = TRUE;
++    }
++
++    return identity && !unknown ? SEEK_BASES_IDENTITY : SEEK_BASES_KEEP_IDENTITY;
++}
++
+ /* A decode time that lands more than this (1 s, in 100 ns units) before the stream's
+  * last output starts a new timestamp run: within a run decode times do not step back. */
+ #define HLS_LIVE_BACKSTEP 10000000
+@@ -380,20 +449,26 @@ static void normalize_hls_timestamps( struct demuxer *demuxer, struct stream *st
+     }
+ }
+ 
++static BOOL asf_mpeg4_fixup_applies( const AVFormatContext *ctx, const AVStream *avstream )
++{
++    const AVDictionaryEntry *entry;
++
++    if (!ctx->iformat || !strstr( ctx->iformat->name, "asf" )) return FALSE;
++    if (avstream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) return FALSE;
++    if (avstream->codecpar->codec_id != AV_CODEC_ID_MPEG4) return FALSE;
++    if (!(entry = av_dict_get( ctx->metadata, "WMFSDKVersion", NULL, 0 )) ||
++        strcmp( entry->value, "12.0.7601.17514" ))
++        return FALSE;
++    return av_dict_get( ctx->metadata, "Buffer Average", NULL, 0 ) != NULL;
++}
++
+ static void fixup_asf_mpeg4_timestamps( const AVFormatContext *ctx, AVStream *avstream,
+         struct stream *stream, struct sample *sample )
+ {
+-    const AVDictionaryEntry *entry;
+     INT64 duration = sample->duration;
+     AVRational frame_rate;
+ 
+-    if (!ctx->iformat || !strstr( ctx->iformat->name, "asf" )) return;
+-    if (avstream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) return;
+-    if (avstream->codecpar->codec_id != AV_CODEC_ID_MPEG4) return;
+-    if (!(entry = av_dict_get( ctx->metadata, "WMFSDKVersion", NULL, 0 )) ||
+-        strcmp( entry->value, "12.0.7601.17514" ))
+-        return;
+-    if (!av_dict_get( ctx->metadata, "Buffer Average", NULL, 0 )) return;
++    if (!asf_mpeg4_fixup_applies( ctx, avstream )) return;
+ 
+     if (duration <= 0 || duration == AV_NOPTS_VALUE)
+     {
+@@ -548,6 +623,15 @@ static INT64 get_video_frame_duration( const AVFormatContext *ctx, AVStream *avs
+     return av_rescale_q( 1, av_inv_q( frame_rate ), (AVRational){1, 10000000} );
+ }
+ 
++static BOOL audio_params_missing_format( const AVCodecParameters *params )
++{
++#if LIBAVUTIL_VERSION_MAJOR >= 58
++    return !params->sample_rate || !params->ch_layout.nb_channels;
++#else
++    return !params->sample_rate || !params->channels;
++#endif
++}
++
+ static BOOL context_has_audio_missing_format( const AVFormatContext *ctx )
+ {
+     UINT i;
+@@ -558,13 +642,7 @@ static BOOL context_has_audio_missing_format( const AVFormatContext *ctx )
+     {
+         const AVCodecParameters *params = ctx->streams[i]->codecpar;
+ 
+-        if (params->codec_type != AVMEDIA_TYPE_AUDIO)
+-            continue;
+-#if LIBAVUTIL_VERSION_MAJOR >= 58
+-        if (!params->sample_rate || !params->ch_layout.nb_channels)
+-#else
+-        if (!params->sample_rate || !params->channels)
+-#endif
++        if (params->codec_type == AVMEDIA_TYPE_AUDIO && audio_params_missing_format( params ))
+             return TRUE;
+     }
+ 
+@@ -679,6 +757,7 @@ static NTSTATUS raw_mpegvideo_seek( struct demuxer *demuxer, INT64 timestamp )
+     BYTE *buffer;
+     UINT32 state = 0xffffffff;
+     unsigned int i;
++    BOOL hit;
+ 
+     if (demuxer->direct_url) return STATUS_NOT_SUPPORTED;
+     if (!demuxer->ctx->iformat || strcmp( demuxer->ctx->iformat->name, "mpegvideo" ))
+@@ -688,6 +767,13 @@ static NTSTATUS raw_mpegvideo_seek( struct demuxer *demuxer, INT64 timestamp )
+ 
+     length = context->length;
+     target = min( length, (UINT64)av_rescale( timestamp, length, demuxer->duration ) );
++    /* The seek right after a scan, to its target, lands where the scan did, without reading the
++     * bytes again: as when the first read starts the source again at a seek's position. Any other
++     * seek scans, and so does the one after it. */
++    hit = target == demuxer->raw_seek_target;
++    offset = demuxer->raw_seek_offset;
++    demuxer->raw_seek_target = UINT64_MAX;
++    if (hit) goto found;
+     if (!(buffer = malloc( buffer_size ))) return STATUS_NO_MEMORY;
+ 
+     for (offset = 0; offset < target; offset += buffer_size)
+@@ -712,6 +798,9 @@ static NTSTATUS raw_mpegvideo_seek( struct demuxer *demuxer, INT64 timestamp )
+ 
+     free( buffer );
+     offset = last_gop ? last_gop : last_picture;
++    demuxer->raw_seek_target = target;
++    demuxer->raw_seek_offset = offset;
++found:
+     TRACE( "raw MPEG video seek timestamp %s, target offset %s, seek offset %s.\n",
+             wine_dbgstr_longlong( timestamp ), wine_dbgstr_longlong( target ), wine_dbgstr_longlong( offset ) );
+ 
+@@ -1227,6 +1316,630 @@ static BOOL is_http_hls_url( const char *url )
+     return FALSE;
+ }
+ 
++/* The short side, in lines, up to which a larger variant is preferred. It is compared after the pair and audio keys: a
++ * variant above it is chosen only when no variant that is equal in those keys fits. */
++#define HLS_MAX_VIDEO_LINES 1080
++
++/* Whether a stream is usable: not discarded, with a known codec and, as probed, a picture size for video or a sample
++ * rate and a channel count for audio. A picture attached as cover art is not video that plays. */
++static BOOL stream_is_usable( const AVStream *stream )
++{
++    const AVCodecParameters *par = stream->codecpar;
++
++    if (stream->discard >= AVDISCARD_ALL || par->codec_id == AV_CODEC_ID_NONE) return FALSE;
++    if (par->codec_type == AVMEDIA_TYPE_VIDEO)
++        return par->width > 0 && par->height > 0 && !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
++    return par->codec_type == AVMEDIA_TYPE_AUDIO && !audio_params_missing_format( par );
++}
++
++static BOOL program_has_stream( const AVProgram *program, unsigned int index )
++{
++    unsigned int i;
++
++    for (i = 0; i < program->nb_stream_indexes; i++) if (program->stream_index[i] == index) return TRUE;
++    return FALSE;
++}
++
++/* What a variant would play. Streams are exposed in index order, and the default media engine plays the first video
++ * and the first audio stream it is given. */
++struct hls_variant
++{
++    int video; /* the index of the video stream it plays, or -1 */
++    int audio; /* the index of the audio stream it plays, or -1 */
++    BOOL h264;
++    BOOL common_audio;
++    BOOL pair_observed;
++    int lines;
++    INT64 bitrate;
++};
++
++/* The stream of one kind that a variant plays: of its usable streams of that kind, the first that the probe read packets
++ * of, or the first when the probe read packets of none of them. A container can describe a track that has no packets. */
++static int get_hls_variant_stream( const struct demuxer *demuxer, const AVProgram *program, enum AVMediaType type )
++{
++    int first = -1;
++    UINT i;
++
++    for (i = 0; i < demuxer->stream_count; i++)
++    {
++        const AVStream *stream = demuxer->ctx->streams[i];
++
++        if (stream->codecpar->codec_type != type || !program_has_stream( program, i ) || !stream_is_usable( stream ))
++            continue;
++        if (stream->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS) return i;
++        if (first < 0) first = i;
++    }
++    return first;
++}
++
++static void get_hls_variant( const struct demuxer *demuxer, const AVProgram *program, struct hls_variant *variant )
++{
++    const AVDictionaryEntry *entry;
++    const AVCodecParameters *par;
++
++    memset( variant, 0, sizeof(*variant) );
++    if ((entry = av_dict_get( program->metadata, "variant_bitrate", NULL, 0 )))
++        variant->bitrate = strtoll( entry->value, NULL, 10 );
++    if ((variant->audio = get_hls_variant_stream( demuxer, program, AVMEDIA_TYPE_AUDIO )) >= 0)
++    {
++        par = demuxer->ctx->streams[variant->audio]->codecpar;
++        variant->common_audio = par->codec_id == AV_CODEC_ID_AAC || par->codec_id == AV_CODEC_ID_MP3;
++    }
++    if ((variant->video = get_hls_variant_stream( demuxer, program, AVMEDIA_TYPE_VIDEO )) >= 0)
++    {
++        par = demuxer->ctx->streams[variant->video]->codecpar;
++        variant->h264 = par->codec_id == AV_CODEC_ID_H264;
++        /* The shorter side, so that upright video counts like its rotated form. */
++        variant->lines = min( par->width, par->height );
++    }
++    variant->pair_observed = variant->video >= 0 && variant->audio >= 0
++            && (demuxer->ctx->streams[variant->video]->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS)
++            && (demuxer->ctx->streams[variant->audio]->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS);
++}
++
++/* Prefer a pair with packets on both tracks. A track described in the header may be empty.
++ * With equal evidence, prefer AAC or MP3, then resolution, H.264 and bitrate in that order.
++ * Keep the first listed variant on a tie. */
++static BOOL hls_variant_is_better( const struct hls_variant *a, const struct hls_variant *b, BOOL uncapped )
++{
++    BOOL a_fits = uncapped || a->lines <= HLS_MAX_VIDEO_LINES;
++    BOOL b_fits = uncapped || b->lines <= HLS_MAX_VIDEO_LINES;
++
++    if (a->pair_observed != b->pair_observed) return a->pair_observed;
++    if (a->common_audio != b->common_audio) return a->common_audio;
++    if (a_fits != b_fits) return a_fits;
++    if (a->lines != b->lines) return a_fits ? a->lines > b->lines : a->lines < b->lines;
++    if (a->h264 != b->h264) return a->h264;
++    return a->bitrate > b->bitrate;
++}
++
++#define HLS_REDUCE_MAX_SIZE (1 << 20)
++#define HLS_NOT_REDUCED 1
++
++static BOOL hls_uncapped(void)
++{
++    const char *value = getenv( "PROTON_HLS_UNCAP" );
++    return value && !strcmp( value, "1" );
++}
++
++/* Inspect tags conservatively before opening child playlists. Leave ambiguous
++ * masters to the ordinary demuxer, including duplicate or truncated fields. */
++struct hls_attributes
++{
++    char group[3][64], type[32], id[64], bandwidth[32], size[32], codecs[256];
++};
++
++static BOOL hls_attributes( const char *p, struct hls_attributes *a )
++{
++    const char *keys[32], *key, *value;
++    size_t lengths[32], n = 0, size, len, i;
++    static const char *const names[] = {"AUDIO", "VIDEO", "SUBTITLES", "TYPE", "GROUP-ID",
++                                        "BANDWIDTH", "RESOLUTION", "CODECS"};
++    char *dest[] = {a->group[0], a->group[1], a->group[2], a->type, a->id, a->bandwidth, a->size, a->codecs};
++    const size_t limits[] = {sizeof(a->group[0]), sizeof(a->group[1]), sizeof(a->group[2]),
++                             sizeof(a->type), sizeof(a->id), sizeof(a->bandwidth), sizeof(a->size), sizeof(a->codecs)};
++
++    memset( a, 0, sizeof(*a) );
++    while (*p)
++    {
++        key = p;
++        size = strspn( p, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" );
++        if (!size || key[size] != '=' || n == ARRAY_SIZE(keys)) return FALSE;
++        for (i = 0; i < n; i++)
++            if (lengths[i] == size && !memcmp( keys[i], key, size )) return FALSE;
++        keys[n] = key;
++        lengths[n++] = size;
++        p += size + 1;
++        if (*p == '"')
++        {
++            value = ++p;
++            if (!(p = strchr( p, '"' ))) return FALSE;
++            len = p++ - value;
++        }
++        else
++        {
++            value = p;
++            len = strcspn( p, ",\" \t" );
++            p += len;
++        }
++        for (i = 0; i < ARRAY_SIZE(names); i++)
++        {
++            if (strlen( names[i] ) != size || memcmp( names[i], key, size )) continue;
++            if (!len || len >= limits[i]) return FALSE;
++            memcpy( dest[i], value, len );
++            break;
++        }
++        if (*p && (*p++ != ',' || !*p)) return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL hls_positive_integer( const char **p, INT64 *value )
++{
++    char *end;
++
++    if (**p < '0' || **p > '9') return FALSE;
++    errno = 0;
++    *value = strtoll( *p, &end, 10 );
++    *p = end;
++    return !errno && *value > 0;
++}
++
++/* Index zero means the kind is advertised. The subsequent probe must still
++ * find a usable stream with actual packets before retaining this reduction. */
++static BOOL get_hls_variant_from_attributes( struct hls_attributes *a, struct hls_variant *v )
++{
++    static const char *const video[] = {"hvc1", "hev1", "dvh1", "dvhe", "vp09", "vp08", "av01"};
++    static const char *const audio[] = {"ac-3", "ec-3", "opus", "fLaC", "alac"};
++    const char *p = a->bandwidth;
++    char *codec, *next;
++    INT64 width, height;
++    UINT i;
++
++    memset( v, 0, sizeof(*v) );
++    v->video = v->audio = -1;
++    if (!hls_positive_integer( &p, &v->bitrate ) || *p) return FALSE;
++    if (*(p = a->size))
++    {
++        if (!hls_positive_integer( &p, &width ) || *p++ != 'x' || !hls_positive_integer( &p, &height )
++                || *p || width > INT_MAX || height > INT_MAX) return FALSE;
++        v->lines = min( width, height );
++    }
++    for (codec = a->codecs; codec; codec = next)
++    {
++        if ((next = strchr( codec, ',' ))) *next++ = 0;
++        codec += strspn( codec, " \t" );
++        if (!*codec) continue;
++        if (!strncmp( codec, "avc1", 4 ) || !strncmp( codec, "avc3", 4 ))
++        {
++            v->video = 0;
++            v->h264 = TRUE;
++            continue;
++        }
++        if (!strncmp( codec, "mp4a", 4 ))
++        {
++            v->audio = 0;
++            if (av_strncasecmp( codec, "mp4a.a", 6 )) v->common_audio = TRUE;
++            continue;
++        }
++        for (i = 0; i < ARRAY_SIZE(video); i++) if (!strncmp( codec, video[i], 4 )) break;
++        if (i != ARRAY_SIZE(video))
++        {
++            v->video = 0;
++            continue;
++        }
++        for (i = 0; i < ARRAY_SIZE(audio); i++) if (!strncmp( codec, audio[i], 4 )) break;
++        if (i != ARRAY_SIZE(audio)) v->audio = 0;
++        else if (strncmp( codec, "stpp", 4 ) && strncmp( codec, "wvtt", 4 )) return FALSE;
++    }
++    if ((v->video >= 0) != !!v->lines || (a->group[0][0] && v->audio < 0)) return FALSE;
++    return v->audio >= 0 || v->video >= 0;
++}
++
++/* Keep the selected tag and URI together. Check rendition types separately:
++ * a subtitle and an audio rendition can have the same group name. */
++static int reduce_hls_playlist( const char *data, size_t size, BOOL uncapped, char **reduced,
++                                struct hls_variant *chosen )
++{
++    static const char *const types[] = {"AUDIO", "VIDEO", "SUBTITLES", "CLOSED-CAPTIONS"};
++    struct hls_attributes attrs;
++    struct hls_variant best = {0}, variant;
++    char groups[3][64] = {{0}}, *copy, *end, *line, *p, *out = NULL;
++    const char *tag = NULL, *uri = NULL;
++    BOOL waiting = FALSE, pair = FALSE, audio = FALSE, video = FALSE, both;
++    BOOL found[3] = {FALSE};
++    int ret = HLS_NOT_REDUCED;
++    UINT i, variants = 0;
++
++    *reduced = NULL;
++    if (size > HLS_REDUCE_MAX_SIZE || size < 8 || memchr( data, 0, size ) || memcmp( data, "#EXTM3U", 7 )
++            || (data[7] != '\n' && data[7] != '\r')) return HLS_NOT_REDUCED;
++    if (!(copy = malloc( size + 1 ))) return AVERROR(ENOMEM);
++    memcpy( copy, data, size );
++    copy[size] = 0;
++    if (strstr( copy, "\n#EXTINF:" ) || !strstr( copy, "\n#EXT-X-STREAM-INF:" )) goto done;
++    end = copy + size;
++    for (p = copy; p < end; ++p)
++    {
++        if (*p == '\r' && (p + 1 == end || p[1] != '\n')) goto done;
++        if (*p == '\n' || *p == '\r') *p = 0;
++    }
++    for (line = copy; line < end; line += strlen( line ) + 1)
++    {
++        if (!*line) continue;
++        if (*line != '#')
++        {
++            if (!waiting) goto done;
++            if (!uri) uri = line;
++            waiting = FALSE;
++            continue;
++        }
++        if (strncmp( line, "#EXT-X-STREAM-INF:", 18 )) continue;
++        if (waiting || !hls_attributes( line + 18, &attrs )
++                || !get_hls_variant_from_attributes( &attrs, &variant )) goto done;
++        waiting = TRUE;
++        ++variants;
++        if (variant.audio >= 0) audio = TRUE;
++        if (variant.video >= 0) video = TRUE;
++        both = variant.audio >= 0 && variant.video >= 0;
++        if (tag && (pair != both ? pair : !hls_variant_is_better( &variant, &best, uncapped ))) continue;
++        pair = both;
++        best = variant;
++        tag = line;
++        uri = NULL;
++        memcpy( groups, attrs.group, sizeof(groups) );
++    }
++    if (waiting || variants < 2 || (!pair && audio && video)) goto done;
++    if (!(out = malloc( size + 2 )))
++    {
++        ret = AVERROR(ENOMEM);
++        goto done;
++    }
++    p = out;
++    for (line = copy; line < end; line += strlen( line ) + 1)
++    {
++        size_t len = strlen( line );
++
++        if (!len || (*line != '#' && line != uri) || !strncmp( line, "#EXT-X-I-FRAME-STREAM-INF:", 26 )) continue;
++        if (!strncmp( line, "#EXT-X-STREAM-INF:", 18 ) && line != tag) continue;
++        if (!strncmp( line, "#EXT-X-MEDIA:", 13 ))
++        {
++            if (!hls_attributes( line + 13, &attrs ) || !attrs.id[0]) goto done;
++            for (i = 0; i < ARRAY_SIZE(types); ++i) if (!strcmp( attrs.type, types[i] )) break;
++            if (i == ARRAY_SIZE(types)) goto done;
++            if (i >= ARRAY_SIZE(groups) || strcmp( groups[i], attrs.id )) continue;
++            found[i] = TRUE;
++        }
++        memcpy( p, line, len );
++        p += len;
++        *p++ = '\n';
++    }
++    for (i = 0; i < ARRAY_SIZE(groups); i++) if (groups[i][0] && !found[i]) goto done;
++    *p = 0;
++    *chosen = best;
++    *reduced = out;
++    out = NULL;
++    ret = 0;
++done:
++    free( out );
++    free( copy );
++    return ret;
++}
++
++/* Choose a single program after probing. A video and audio pair outranks a single kind.
++ * Leave all streams alone if the two kinds occur only in separate programs or neither is usable.
++ * Keep shared tracks, but hide unusable and earlier tracks of each selected kind so that the
++ * default player sees our choices first. A discarded playlist may still have buffered packets. */
++static void demuxer_select_hls_variant( struct demuxer *demuxer, BOOL uncapped )
++{
++    AVFormatContext *ctx = demuxer->ctx;
++    struct hls_variant variant, pair = {0}, other = {0};
++    AVProgram *best_pair = NULL, *best_other = NULL, *program;
++    const struct hls_variant *best;
++    BOOL any_video = FALSE, any_audio = FALSE;
++    unsigned int i, unused = 0, suppressed = 0;
++
++    for (i = 0; i < ctx->nb_programs; i++)
++    {
++        get_hls_variant( demuxer, ctx->programs[i], &variant );
++        if (variant.video >= 0) any_video = TRUE;
++        if (variant.audio >= 0) any_audio = TRUE;
++        if (variant.video >= 0 && variant.audio >= 0)
++        {
++            if (!best_pair || hls_variant_is_better( &variant, &pair, uncapped )) best_pair = ctx->programs[i], pair = variant;
++        }
++        else if ((variant.video >= 0 || variant.audio >= 0)
++                && (!best_other || hls_variant_is_better( &variant, &other, uncapped )))
++            best_other = ctx->programs[i], other = variant;
++    }
++    if (!best_pair && any_video == any_audio)
++    {
++        /* Nothing is usable, or any one variant would lose a kind that another one plays. */
++        TRACE_(mediaphase)( "select demuxer=%u program=-1 of %u pair=0 unused=0 suppressed=0\n", demuxer->serial,
++                            ctx->nb_programs );
++        return;
++    }
++    program = best_pair ? best_pair : best_other;
++    best = best_pair ? &pair : &other;
++
++    for (i = 0; i < demuxer->stream_count; i++)
++    {
++        AVStream *stream = ctx->streams[i];
++        enum AVMediaType type = stream->codecpar->codec_type;
++        int played = type == AVMEDIA_TYPE_VIDEO ? best->video : type == AVMEDIA_TYPE_AUDIO ? best->audio : -1;
++        BOOL chosen = program_has_stream( program, i );
++
++        if (chosen && (played < 0 || ((int)i >= played && stream_is_usable( stream )))) continue;
++        if (chosen) suppressed++;
++        else unused++;
++        stream->discard = AVDISCARD_ALL;
++        demuxer->streams[i].unused_variant = TRUE;
++    }
++    for (i = 0; i < ctx->nb_programs; i++) if (ctx->programs[i] != program) ctx->programs[i]->discard = AVDISCARD_ALL;
++
++    TRACE_(mediaphase)( "select demuxer=%u program=%d of %u pair=%d unused=%u suppressed=%u\n", demuxer->serial,
++                        program->id, ctx->nb_programs, !!best_pair, unused, suppressed );
++}
++
++static UINT demuxer_serial;
++
++/* Every format open of a direct HTTP or RTMP route, so that each attempt can be paired with its result. */
++static int demuxer_open_input( struct demuxer *demuxer, const char *url, const AVInputFormat *hint,
++                               AVDictionary **options, const char *attempt )
++{
++    int ret;
++
++    TRACE_(mediaphase)( "open demuxer=%u attempt=%s\n", demuxer->serial, attempt );
++    ret = avformat_open_input( &demuxer->ctx, url, hint, options );
++    TRACE_(mediaphase)( "open-returned demuxer=%u attempt=%s ret=%d\n", demuxer->serial, attempt, ret );
++    return ret;
++}
++
++/* The probe of a context; the open's deadline still applies. */
++static int demuxer_find_stream_info( struct demuxer *demuxer )
++{
++    int ret;
++
++    TRACE_(mediaphase)( "probe-entered demuxer=%u\n", demuxer->serial );
++    ret = avformat_find_stream_info( demuxer->ctx, NULL );
++    TRACE_(mediaphase)( "probe-returned demuxer=%u ret=%d\n", demuxer->serial, ret );
++    return ret;
++}
++
++#define HLS_PLAYLIST_MAX_SIZE (16 << 20)
++#define HLS_OPEN_ORDINARY 1
++
++/* Retain the original URL input through both candidate opens. Its final
++ * location and HTTP options are the ones FFmpeg would see on a direct open. */
++struct hls_playlist
++{
++    AVIOContext *io, *source;
++    char *data, *reduced;
++    const char *input;
++    int size, input_size, position;
++};
++
++static int hls_playlist_read( void *opaque, uint8_t *buffer, int size )
++{
++    struct hls_playlist *playlist = opaque;
++
++    if (playlist->position >= playlist->input_size) return AVERROR_EOF;
++    size = min( size, playlist->input_size - playlist->position );
++    memcpy( buffer, playlist->input + playlist->position, size );
++    playlist->position += size;
++    return size;
++}
++
++static void *hls_playlist_child_next( void *obj, void *prev )
++{
++    struct hls_playlist *playlist = ((AVIOContext *)obj)->opaque;
++    return prev ? NULL : playlist->source;
++}
++
++static const AVClass hls_playlist_class =
++{
++    .class_name = "winedmo HLS playlist",
++    .item_name = av_default_item_name,
++    .version = LIBAVUTIL_VERSION_INT,
++    .child_next = hls_playlist_child_next,
++};
++
++/* Close the format before freeing the custom IO. FFmpeg may replace the buffer. */
++static void hls_playlist_free_input( struct hls_playlist *playlist )
++{
++    if (playlist->io) av_freep( &playlist->io->buffer );
++    avio_context_free( &playlist->io );
++    playlist->input = NULL;
++    playlist->position = playlist->input_size = 0;
++}
++
++static void hls_playlist_destroy( struct hls_playlist **playlist )
++{
++    if (!*playlist) return;
++    hls_playlist_free_input( *playlist );
++    free( (*playlist)->data );
++    free( (*playlist)->reduced );
++    free( *playlist );
++    *playlist = NULL;
++}
++
++static BOOL hls_failure_is_final( struct demuxer *demuxer, int ret )
++{
++    return ret == AVERROR_EXIT || ret == AVERROR(ENOMEM) || ret == AVERROR(EMFILE) || ret == AVERROR(ENFILE)
++            || ret == AVERROR_OPTION_NOT_FOUND || ret == AVERROR(EINVAL) || ret == AVERROR_PROTOCOL_NOT_FOUND
++            || demuxer_interrupt_callback( demuxer );
++}
++
++/* The extra byte distinguishes an exact fit from a response above the cap. */
++static int hls_read_root( struct demuxer *demuxer, const char *url, AVDictionary **options )
++{
++    struct hls_playlist *playlist = demuxer->hls_playlist;
++    int ret, capacity = 0;
++    char *data;
++
++    if (demuxer_interrupt_callback( demuxer )) return AVERROR_EXIT;
++    TRACE_(mediaphase)( "open demuxer=%u attempt=root\n", demuxer->serial );
++    ret = avio_open2( &playlist->source, url, AVIO_FLAG_READ, &demuxer->ctx->interrupt_callback, options );
++    TRACE_(mediaphase)( "open-returned demuxer=%u attempt=root ret=%d\n", demuxer->serial, ret );
++    if (ret < 0) return ret;
++    av_dict_set( options, "tls_verify", NULL, 0 );
++    if (av_dict_count( *options )) return AVERROR_OPTION_NOT_FOUND;
++    for (;;)
++    {
++        if (demuxer_interrupt_callback( demuxer )) return AVERROR_EXIT;
++        if (playlist->size == capacity)
++        {
++            if (capacity == HLS_PLAYLIST_MAX_SIZE + 1) return HLS_OPEN_ORDINARY;
++            capacity = min( HLS_PLAYLIST_MAX_SIZE + 1, capacity ? capacity * 2 : 65536 );
++            if (!(data = realloc( playlist->data, capacity + 1 ))) return AVERROR(ENOMEM);
++            playlist->data = data;
++        }
++        ret = avio_read( playlist->source, (uint8_t *)playlist->data + playlist->size, capacity - playlist->size );
++        if (ret <= 0) break;
++        playlist->size += ret;
++    }
++    if (ret < 0 && ret != AVERROR_EOF) return ret;
++    if (playlist->source->error < 0 && playlist->source->error != AVERROR_EOF) return playlist->source->error;
++    playlist->data[playlist->size] = 0;
++    return demuxer_interrupt_callback( demuxer ) ? AVERROR_EXIT : 0;
++}
++
++static int demuxer_open_hls_input( struct demuxer *demuxer, const char *url, const AVInputFormat *hint,
++                                   AVDictionary *options, BOOL reduced, AVDictionary **left )
++{
++    static const char *const names[] = {"protocol_whitelist", "extension_picky", "seg_format_options"};
++    struct hls_playlist *playlist = demuxer->hls_playlist;
++    const AVDictionaryEntry *entry;
++    uint8_t *buffer;
++    UINT i;
++    int ret;
++
++    av_dict_free( left );
++    hls_playlist_free_input( playlist );
++    if (demuxer_interrupt_callback( demuxer )) return AVERROR_EXIT;
++    for (i = 0; i < ARRAY_SIZE(names); ++i)
++        if ((entry = av_dict_get( options, names[i], NULL, 0 ))
++                && (ret = av_dict_set( left, names[i], entry->value, 0 )) < 0) return ret;
++    if ((ret = av_dict_set( left, "cookies_from_requests", "1", 0 )) < 0) return ret;
++    if (!demuxer->ctx && !(demuxer->ctx = avformat_alloc_context())) return AVERROR(ENOMEM);
++    demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
++    demuxer->ctx->interrupt_callback.opaque = demuxer;
++    playlist->input = reduced ? playlist->reduced : playlist->data;
++    playlist->input_size = reduced ? (int)strlen( playlist->reduced ) : playlist->size;
++    if (!(buffer = av_malloc( 4096 ))) return AVERROR(ENOMEM);
++    if (!(playlist->io = avio_alloc_context( buffer, 4096, 0, playlist, hls_playlist_read, NULL, NULL )))
++    {
++        av_free( buffer );
++        return AVERROR(ENOMEM);
++    }
++    playlist->io->av_class = &hls_playlist_class;
++    if (demuxer_interrupt_callback( demuxer )) return AVERROR_EXIT;
++    demuxer->ctx->pb = playlist->io;
++    demuxer->ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
++    return demuxer_open_input( demuxer, url, hint, left, reduced ? "reduced" : "whole" );
++}
++
++/* A TS program may gain a PID during the normal probe. Wait for that probe
++ * before deciding that the advertised pair would lose picture or sound. */
++static int demuxer_check_hls_variant( struct demuxer *demuxer, const struct hls_variant *variant,
++                                      AVDictionary *left )
++{
++    BOOL video = FALSE, audio = FALSE;
++    UINT i;
++    int ret;
++
++    if (av_dict_count( left )) return AVERROR_OPTION_NOT_FOUND;
++    if (demuxer_interrupt_callback( demuxer )) return AVERROR_EXIT;
++    if ((ret = demuxer_find_stream_info( demuxer )) < 0) return ret;
++    for (i = 0; i < demuxer->ctx->nb_streams; ++i)
++    {
++        const AVStream *stream = demuxer->ctx->streams[i];
++        if (!stream_is_usable( stream ) || !(stream->event_flags & AVSTREAM_EVENT_FLAG_NEW_PACKETS)) continue;
++        if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) video = TRUE;
++        if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) audio = TRUE;
++    }
++    if ((!video && variant->video >= 0) || (!audio && variant->audio >= 0)) return AVERROR_STREAM_NOT_FOUND;
++    demuxer->hls_probed = TRUE;
++    return 0;
++}
++
++/* Use one root body for the chosen rendition and any whole-master retry.
++ * Each attempt gets fresh format and IO state under the same open deadline. */
++static int demuxer_open_hls_playlist( struct demuxer *demuxer, const char *url, const AVInputFormat *hint,
++                                      AVDictionary **options, BOOL uncapped )
++{
++    const AVClass *class = hint->priv_class;
++    AVDictionary *request = NULL, *left = NULL;
++    struct hls_playlist *playlist;
++    struct hls_variant chosen;
++    BOOL forbidden = FALSE;
++    int ret;
++
++    if (!class || !av_opt_find( &class, "cookies_from_requests", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ )
++            || !http_has_close_delimited_eof()) return HLS_OPEN_ORDINARY;
++    if (!(playlist = calloc( 1, sizeof(*playlist) ))) return AVERROR(ENOMEM);
++    demuxer->hls_playlist = playlist;
++    demuxer_enter_ffmpeg( demuxer );
++    if ((ret = av_dict_copy( &request, *options, 0 )) < 0) goto done;
++    av_dict_set( &request, "extension_picky", NULL, 0 );
++    av_dict_set( &request, "seg_format_options", NULL, 0 );
++    if ((ret = av_dict_set( &request, "close_delimited_eof", "1", 0 )) < 0) goto done;
++    if ((ret = hls_read_root( demuxer, url, &request )))
++    {
++        /* A failed open has had all its reconnects: the same request again only doubles the wait for the error.
++         * A body that broke off still gets the ordinary open, which reads it by other rules. */
++        if (ret < 0 && playlist->source && ret != AVERROR_HTTP_FORBIDDEN && !hls_failure_is_final( demuxer, ret ))
++            ret = HLS_OPEN_ORDINARY;
++        goto done;
++    }
++
++    ret = reduce_hls_playlist( playlist->data, playlist->size, uncapped, &playlist->reduced, &chosen );
++    TRACE_(mediaphase)( "reduce demuxer=%u result=%d\n", demuxer->serial, ret );
++    if (ret < 0) goto done;
++    if (!ret)
++    {
++        ret = demuxer_open_hls_input( demuxer, url, hint, *options, TRUE, &left );
++        if (!ret)
++        {
++            ret = demuxer_check_hls_variant( demuxer, &chosen, left );
++            if (ret < 0)
++            {
++                TRACE_(mediaphase)( "reject demuxer=%u ret=%d\n", demuxer->serial, ret );
++                avformat_close_input( &demuxer->ctx );
++                TRACE_(mediaphase)( "rejected demuxer=%u\n", demuxer->serial );
++            }
++        }
++        if (ret < 0 && !hls_failure_is_final( demuxer, ret ))
++        {
++            forbidden = ret == AVERROR_HTTP_FORBIDDEN;
++            ret = HLS_NOT_REDUCED;
++        }
++    }
++    if (ret == HLS_NOT_REDUCED)
++    {
++        ret = demuxer_open_hls_input( demuxer, url, hint, *options, FALSE, &left );
++        if (forbidden && ret < 0 && !hls_failure_is_final( demuxer, ret )) ret = AVERROR_HTTP_FORBIDDEN;
++    }
++    if (!ret)
++    {
++        free( playlist->data );
++        free( playlist->reduced );
++        playlist->data = playlist->reduced = NULL;
++        playlist->input = NULL;
++        playlist->input_size = playlist->position = 0;
++        av_dict_free( options );
++        *options = left;
++        left = NULL;
++    }
++done:
++    if (playlist->source) avio_closep( &playlist->source );
++    demuxer_leave_ffmpeg( demuxer );
++    if (ret) hls_playlist_destroy( &demuxer->hls_playlist );
++    av_dict_free( &request );
++    av_dict_free( &left );
++    return ret;
++}
++
+ enum direct_network_url
+ {
+     DIRECT_NETWORK_NONE,
+@@ -1278,6 +1991,11 @@ static char *normalize_rtsp_url( const char *url, enum direct_network_url kind )
+     return ret;
+ }
+ 
++static BOOL is_rtmp_url( const char *url )
++{
++    return url && (!strncasecmp( url, "rtmp://", 7 ) || !strncasecmp( url, "rtmps://", 8 ));
++}
++
+ static void demuxer_free_context( struct demuxer *demuxer )
+ {
+     av_packet_free( &demuxer->last_packet );
+@@ -1289,6 +2007,7 @@ static void demuxer_free_context( struct demuxer *demuxer )
+         /* Do not renew an expired open/probe deadline during failure cleanup. */
+         if (demuxer->io_timeout && !__atomic_load_n( &demuxer->deadline, __ATOMIC_RELAXED ))
+             demuxer_set_deadline( demuxer, demuxer->io_timeout );
++        TRACE_(mediaphase)( "close demuxer=%u\n", demuxer->serial );
+         if (demuxer->ctx->iformat && !strcmp( demuxer->ctx->iformat->name, "rtsp" ))
+         {
+             /* The demux thread is gone, so this close is single-threaded. rtsp_read_close() sends TEARDOWN through the interrupt-checked
+@@ -1310,10 +2029,15 @@ static void demuxer_free_context( struct demuxer *demuxer )
+         }
+         else
+         {
++            /* An RTMP session ends with its connection: refuse the writes of the close instead of waiting for the server to take them. */
++            if (demuxer->rtmp) __atomic_store_n( &demuxer->teardown_deadline, 1, __ATOMIC_RELAXED );
+             demuxer_enter_ffmpeg( demuxer );
+             avformat_close_input( &demuxer->ctx );
+             demuxer_leave_ffmpeg( demuxer );
++            if (demuxer->rtmp) __atomic_store_n( &demuxer->teardown_deadline, 0, __ATOMIC_RELAXED );
+         }
++        TRACE_(mediaphase)( "close-returned demuxer=%u\n", demuxer->serial );
++        hls_playlist_destroy( &demuxer->hls_playlist );
+     }
+     else
+     {
+@@ -1361,6 +2085,8 @@ NTSTATUS demuxer_create( void *arg )
+     AVDictionary *options = NULL;
+     char *direct_url = NULL, *p;
+     NTSTATUS failure_status = STATUS_UNSUCCESSFUL;
++    BOOL url_owned = !!(params->flags & DEMUXER_CREATE_URL_OWNED);
++    BOOL uncapped = FALSE;
+     int i, ret;
+ 
+     TRACE( "context %p, remote URL %s, mime %s\n", params->context,
+@@ -1374,6 +2100,8 @@ NTSTATUS demuxer_create( void *arg )
+     mediaconv_demuxer_init();
+ 
+     if (!(demuxer = calloc( 1, sizeof(*demuxer) ))) return STATUS_NO_MEMORY;
++    demuxer->serial = __atomic_add_fetch( &demuxer_serial, 1, __ATOMIC_RELAXED );
++    TRACE_(mediaphase)( "create demuxer=%u url_owned=%d\n", demuxer->serial, url_owned );
+     demuxer->stream_context = params->context;
+     demuxer->hls_timestamp_base = AV_NOPTS_VALUE;
+     demuxer->wake[0] = demuxer->wake[1] = -1;
+@@ -1393,7 +2121,7 @@ NTSTATUS demuxer_create( void *arg )
+         /* Let FFmpeg recognize extensionless HLS by content and response MIME.
+          * Give every HTTP open GE's protocol list and verified TLS, so an
+          * auto-detected HLS playlist can use AES-128 and relative URLs too.
+-         * This does not add a manifest parser or a second open/probe request. */
++         * A recognized scheme-handler playlist can reuse its root response below. */
+         if (av_dict_set( &options, "protocol_whitelist", HTTP_PROTOCOL_WHITELIST, 0 ) < 0) goto failed;
+         /* Open with the Windows media identity; GE's 403 retry below may
+          * replace it once, within the same open deadline. */
+@@ -1417,17 +2145,24 @@ NTSTATUS demuxer_create( void *arg )
+         demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
+         demuxer->ctx->interrupt_callback.opaque = demuxer;
+         demuxer_set_deadline( demuxer, HTTP_OPEN_TIMEOUT_US );
+-        ret = avformat_open_input( &demuxer->ctx, direct_url, hint, &options );
++        if (url_owned) uncapped = hls_uncapped();
++        if (!url_owned || !hls_hint
++                || (ret = demuxer_open_hls_playlist( demuxer, direct_url, hint, &options, uncapped )) == HLS_OPEN_ORDINARY)
++        {
++            ret = demuxer_interrupt_callback( demuxer ) ? AVERROR_EXIT
++                    : demuxer_open_input( demuxer, direct_url, hint, &options, "ordinary" );
++        }
+         if (ret == AVERROR_HTTP_FORBIDDEN && !demuxer_interrupt_callback( demuxer ))
+         {
+             /* As GE11-9: retry a 403 once with its legacy media user agent. A
+              * failed open frees the context but preserves the input options. */
+             WARN( "HTTP source returned 403, retrying with the legacy media user agent.\n" );
+-            if (!(demuxer->ctx = avformat_alloc_context())) goto failed;
++            if (!demuxer->ctx && !(demuxer->ctx = avformat_alloc_context())) goto failed;
+             demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
+             demuxer->ctx->interrupt_callback.opaque = demuxer;
+             if ((ret = av_dict_set( &options, "user_agent", HTTP_FALLBACK_USER_AGENT, 0 )) >= 0)
+-                ret = avformat_open_input( &demuxer->ctx, direct_url, hint, &options );
++                ret = demuxer_interrupt_callback( demuxer ) ? AVERROR_EXIT
++                        : demuxer_open_input( demuxer, direct_url, hint, &options, "legacy" );
+         }
+         if (ret < 0)
+         {
+@@ -1529,6 +2264,49 @@ NTSTATUS demuxer_create( void *arg )
+         free( direct_url );
+         direct_url = NULL;
+     }
++    else if (url_owned && is_rtmp_url( params->url ))
++    {
++        if (!(direct_url = strdup( params->url ))) goto failed;
++        for (p = direct_url; *p && *p != ':'; ++p) *p = av_tolower( *p );
++        TRACE( "media-route=direct-rtmp\n" );
++        if (av_dict_set( &options, "protocol_whitelist", RTMP_PROTOCOL_WHITELIST, 0 ) < 0) goto failed;
++        /* The rtmp protocol's own "timeout" option would make it listen for a connection.
++         * Its TCP or TLS connection inherits rw_timeout, which bounds each idle wait. */
++        if (av_dict_set_int( &options, "rw_timeout", RTMP_IO_TIMEOUT_US, 0 ) < 0) goto failed;
++        if (direct_url[4] == 's' && av_dict_set_int( &options, "tls_verify", 1, 0 ) < 0) goto failed;
++        /* Many servers end a stream by closing the connection. Tell that from a lost one. */
++        if (av_dict_set_int( &options, "rtmp_eof_on_close", 1, 0 ) < 0) goto failed;
++        demuxer->direct_url = demuxer->rtmp = TRUE;
++        /* Metadata can announce a track that never comes. Do not wait for it until the open times out. */
++        demuxer->ctx->max_analyze_duration = 5 * AV_TIME_BASE;
++        demuxer_wake_init( demuxer );
++        demuxer->require_avio_seek = TRUE;
++        demuxer->io_timeout = RTMP_IO_TIMEOUT_US;
++        demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
++        demuxer->ctx->interrupt_callback.opaque = demuxer;
++        demuxer_set_deadline( demuxer, RTMP_OPEN_TIMEOUT_US );
++        if ((ret = demuxer_open_input( demuxer, direct_url, NULL, &options, "rtmp" )) < 0)
++        {
++            WARN( "Failed to open RTMP media, error %s.\n", debugstr_averr(ret) );
++            goto failed;
++        }
++        /* An FFmpeg without this option still plays, but reports every closed connection as lost. */
++        if (av_dict_get( options, "rtmp_eof_on_close", NULL, 0 ))
++        {
++            WARN( "FFmpeg cannot report a closed RTMP connection as the end of the stream.\n" );
++            av_dict_set( &options, "rtmp_eof_on_close", NULL, 0 );
++        }
++        if (av_dict_count( options ))
++        {
++            ERR( "FFmpeg left %d required RTMP option(s) unused.\n", av_dict_count( options ) );
++            goto failed;
++        }
++        /* The server sends in real time and does not seek, so a duration it announces is not used. */
++        demuxer->nonseekable = TRUE;
++        av_dict_free( &options );
++        free( direct_url );
++        direct_url = NULL;
++    }
+     else
+     {
+         if (!(demuxer->ctx->pb = avio_alloc_context( NULL, 0, 0, params->context, unix_read_callback, NULL,
+@@ -1549,7 +2327,8 @@ NTSTATUS demuxer_create( void *arg )
+         (strstr( format->name, "mp4" ) && context_has_h264_codec_aligned_dimensions( demuxer->ctx )))
+     {
+         /* Opening and probing share one absolute network deadline. */
+-        if ((ret = avformat_find_stream_info( demuxer->ctx, NULL )) < 0)
++        if (demuxer->direct_url && demuxer_interrupt_callback( demuxer )) goto failed;
++        if (!demuxer->hls_probed && (ret = demuxer_find_stream_info( demuxer )) < 0)
+         {
+             ERR( "Failed to find stream info, error %s.\n", debugstr_averr(ret) );
+             goto failed;
+@@ -1560,9 +2339,10 @@ NTSTATUS demuxer_create( void *arg )
+     demuxer->duration = params->duration;
+     demuxer->finite_input = demuxer_input_is_finite( demuxer );
+     TRACE( "media-input=%s\n", demuxer->finite_input ? "finite" : "bounded" );
+-    /* MF positions and samples share a zero-based HLS presentation timeline. */
++    /* MF positions and samples share a zero-based HLS presentation timeline. So do those of RTMP,
++     * where the server's clock can be far from zero when joining a running stream. */
+     if (demuxer->ctx->start_time != AV_NOPTS_VALUE &&
+-        strstr( format->name, "hls" ))
++        (demuxer->rtmp || strstr( format->name, "hls" )))
+     {
+         demuxer->hls_timestamp_base = get_user_time( demuxer->ctx->start_time, AV_TIME_BASE_Q );
+     }
+@@ -1580,11 +2360,18 @@ NTSTATUS demuxer_create( void *arg )
+         demuxer->origin.coordinates = demuxer->hls_timestamp_base != AV_NOPTS_VALUE
+                 ? WINE_MF_ORIGIN_NORMALIZED : WINE_MF_ORIGIN_NATIVE;
+     }
++    /* The streams keep the container's times, unless they are rebased one by one (ASF), re-anchored
++     * (HLS), taken from the wall clock or given by a server for each PLAY (RTSP). */
++    demuxer->shared_clock = demuxer_is_seekable( demuxer ) && !demuxer->wallclock_timestamps
++            && !strstr( format->name, "asf" ) && !strstr( format->name, "hls" )
++            && !strstr( format->name, "rtsp" );
+     demuxer->stream_count = demuxer->ctx->nb_streams;
+     if (!(demuxer->streams = calloc( demuxer->stream_count, sizeof(*demuxer->streams) ))) goto failed;
++    demuxer->at_start = TRUE;
+     if (demuxer_create_streams( demuxer )) goto failed;
+ 
+     if (demuxer->direct_url && demuxer_interrupt_callback( demuxer )) goto failed;
++    if (url_owned && demuxer->direct_url && !strcmp( format->name, "hls" )) demuxer_select_hls_variant( demuxer, uncapped );
+     params->demuxer.handle = (UINT_PTR)demuxer;
+     params->stream_count = demuxer->stream_count;
+     if (strstr( format->name, "mp4" )) strcpy( params->mime_type, "video/mp4" );
+@@ -1614,6 +2401,7 @@ NTSTATUS demuxer_create( void *arg )
+      * A direct URL owns an FFmpeg network AVIO context instead. */
+     if (!demuxer->direct_url && strstr( format->name, "mp4" )) parse_mp4_streams_metadata( demuxer );
+     demuxer_set_deadline( demuxer, 0 );
++    TRACE_(mediaphase)( "created demuxer=%u handle=%p wake=%d\n", demuxer->serial, demuxer, demuxer->wake[0] >= 0 );
+     return STATUS_SUCCESS;
+ 
+ failed:
+@@ -1626,6 +2414,7 @@ failed:
+     if (demuxer->direct_url && demuxer_interrupt_callback( demuxer ))
+         failure_status = __atomic_load_n( &demuxer->cancelled, __ATOMIC_ACQUIRE )
+                 ? STATUS_CANCELLED : STATUS_IO_TIMEOUT;
++    TRACE_(mediaphase)( "create-failed demuxer=%u status=%#x\n", demuxer->serial, (UINT)failure_status );
+     if (demuxer->streams)
+     {
+         for (UINT j = 0; j < i; j++)
+@@ -1687,6 +2476,7 @@ NTSTATUS demuxer_abort( void *arg )
+     char byte = 1;
+ 
+     if (!demuxer) return STATUS_INVALID_HANDLE;
++    TRACE_(mediaphase)( "abort demuxer=%u\n", demuxer->serial );
+     __atomic_store_n( &demuxer->terminal, 1, __ATOMIC_RELEASE );
+     __atomic_store_n( &demuxer->cancelled, 1, __ATOMIC_RELEASE );
+     if (demuxer->wake[1] >= 0 && write( demuxer->wake[1], &byte, 1 ) < 0 && errno != EAGAIN)
+@@ -1702,6 +2492,7 @@ NTSTATUS demuxer_get_flags( void *arg )
+     if (!demuxer || !demuxer->ctx) return STATUS_INVALID_HANDLE;
+     params->flags = demuxer_is_seekable( demuxer ) ? WINEDMO_DEMUXER_FLAG_SEEKABLE : 0;
+     if (demuxer->finite_input) params->flags |= WINEDMO_DEMUXER_FLAG_FINITE;
++    if (demuxer->shared_clock) params->flags |= WINEDMO_DEMUXER_FLAG_SHARED_CLOCK;
+     params->origin = demuxer->origin;
+     return STATUS_SUCCESS;
+ }
+@@ -1794,6 +2585,13 @@ static NTSTATUS demuxer_filter_packet( struct demuxer *demuxer, AVPacket **packe
+                     av_packet_free( packet );
+                     continue;
+                 }
++                else if (demuxer->streams[(*packet)->stream_index].unused_variant)
++                {
++                    /* A discarded stream that is not exposed, from a playlist read before the choice
++                     * stopped it or from one that the chosen variant still needs. */
++                    av_packet_free( packet );
++                    continue;
++                }
+             }
+             if (!ret)
+             {
+@@ -1921,6 +2719,7 @@ static NTSTATUS demuxer_read_impl( void *arg )
+     params->stream = packet->stream_index;
+     av_packet_free( &packet );
+     demuxer->last_packet = NULL;
++    demuxer->at_start = FALSE;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1933,6 +2732,8 @@ NTSTATUS demuxer_read( void *arg )
+     if (demuxer) demuxer_enter_ffmpeg( demuxer );
+     status = demuxer_read_impl( arg );
+     if (demuxer) demuxer_leave_ffmpeg( demuxer );
++    if (demuxer && status && status != STATUS_BUFFER_TOO_SMALL)
++        TRACE_(mediaphase)( "read-end demuxer=%u status=%#x\n", demuxer->serial, (UINT)status );
+     return status;
+ }
+ 
+@@ -1968,12 +2769,114 @@ static int demuxer_seek_anchor( const struct demuxer *demuxer, int64_t timestamp
+     return best == original ? -1 : best;
+ }
+ 
++/* Only audio and video streams take part: a data stream keeps the old rule. Cover art is a
++ * video stream without timed packets, and is left out as the seek anchor leaves it out. */
++static BOOL asf_stream_is_av( const struct demuxer *demuxer, UINT index )
++{
++    const AVStream *stream = demuxer->ctx->streams[index];
++    enum AVMediaType type = stream->codecpar->codec_type;
++
++    if (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) return FALSE;
++    return type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO;
++}
++
++static void asf_decide_base_from_packet( struct demuxer *demuxer, const AVPacket *packet )
++{
++    const AVStream *avstream;
++    struct sample sample = {0};
++
++    if ((unsigned int)packet->stream_index >= demuxer->stream_count) return;
++    if (!asf_stream_is_av( demuxer, packet->stream_index )) return;
++    avstream = demuxer->ctx->streams[packet->stream_index];
++    sample.pts = get_stream_time( avstream, packet->pts );
++    sample.dts = get_stream_time( avstream, packet->dts );
++    normalize_stream_timestamps( demuxer->streams + packet->stream_index, &sample );
++}
++
++static BOOL asf_bases_decided( const struct demuxer *demuxer )
++{
++    UINT i;
++
++    for (i = 0; i < demuxer->stream_count; i++)
++        if (asf_stream_is_av( demuxer, i ) && !demuxer->streams[i].timestamp_base_set) return FALSE;
++    return TRUE;
++}
++
++/* Before the first seek away from the start of an ASF file, read its first packets, so streams that
++ * all start near 0 decide their identity bases from them, as a read from the start would, and not
++ * from the packets the seek lands on. The packets are dropped: the seek moves away from them. */
++static void asf_decide_bases_from_start( struct demuxer *demuxer )
++{
++    AVIOContext *pb = demuxer->ctx->pb;
++    int pb_error = pb ? pb->error : 0, pb_eof = pb ? pb->eof_reached : 0;
++    INT64 deadline = av_gettime_relative() + 200000;
++    const char *stop = "no memory";
++    BOOL keep = TRUE;
++    AVPacket *packet;
++    UINT i, count = 0;
++
++    /* The MPEG-4 fixup changes a stream's first times before they decide; leave such files alone. */
++    for (i = 0; i < demuxer->stream_count; i++)
++    {
++        if (asf_mpeg4_fixup_applies( demuxer->ctx, demuxer->ctx->streams[i] ))
++        {
++            TRACE( "demuxer %p, MPEG-4 times are fixed up, bases left to the seek.\n", demuxer );
++            return;
++        }
++    }
++
++    /* A packet kept by a read whose buffer was too small is the first one; the seek frees it. */
++    if (demuxer->last_packet) asf_decide_base_from_packet( demuxer, demuxer->last_packet );
++    if ((packet = av_packet_alloc()))
++    {
++        for (stop = "packet limit"; count < 64; count++)
++        {
++            if (asf_bases_decided( demuxer )) { stop = "all decided"; break; }
++            if (__atomic_load_n( &demuxer->cancelled, __ATOMIC_ACQUIRE )) { stop = "cancelled"; break; }
++            if (av_gettime_relative() >= deadline) { stop = "time limit"; break; }
++            if (av_read_frame( demuxer->ctx, packet ) < 0) { stop = "end or error"; break; }
++            asf_decide_base_from_packet( demuxer, packet );
++            av_packet_unref( packet );
++        }
++        if (count == 64 && asf_bases_decided( demuxer )) stop = "all decided";
++        av_packet_free( &packet );
++    }
++    demuxer->at_start = FALSE;
++
++    /* Keep the bases only if every audio and video stream decided an identity. Otherwise, as when a
++     * stream starts late or has no timed packet in these reads, every stream decides again after the
++     * seek, as before. */
++    for (i = 0; i < demuxer->stream_count; i++)
++        if (asf_stream_is_av( demuxer, i )
++                && (!demuxer->streams[i].timestamp_base_set || demuxer->streams[i].timestamp_base))
++            keep = FALSE;
++    if (!keep)
++    {
++        for (i = 0; i < demuxer->stream_count; i++)
++        {
++            if (!asf_stream_is_av( demuxer, i )) continue;
++            demuxer->streams[i].timestamp_base = 0;
++            demuxer->streams[i].timestamp_base_set = FALSE;
++        }
++    }
++    TRACE( "demuxer %p, %u packets read, stopped on %s, bases %s.\n", demuxer, count, stop,
++           keep ? "kept" : "left to the seek" );
++
++    /* What these reads met is for the seek's own reads to find again; it must not decide the seek. */
++    if (pb)
++    {
++        pb->error = pb_error;
++        pb->eof_reached = pb_eof;
++    }
++}
++
+ static NTSTATUS demuxer_seek_impl( void *arg )
+ {
+     struct demuxer_seek_params *params = arg;
+     struct demuxer *demuxer = get_demuxer( params->demuxer );
+     int64_t timestamp = av_rescale( params->timestamp, AV_TIME_BASE, 10000000 );
+-    BOOL fresh_connection;
++    enum seek_bases bases;
++    BOOL fresh_connection, identity = FALSE;
+     NTSTATUS status;
+     int i, ret, anchor;
+ 
+@@ -1986,6 +2889,16 @@ static NTSTATUS demuxer_seek_impl( void *arg )
+     if (demuxer->hls_timestamp_base != AV_NOPTS_VALUE)
+         timestamp = av_sat_add64( timestamp, av_rescale( demuxer->hls_timestamp_base, AV_TIME_BASE, 10000000 ) );
+ 
++    /* A seek away from the start, before anything was read, would leave each ASF stream's base to the
++     * packet it lands on, which is near the seek position. Decide the bases from the start first. */
++    if (demuxer->at_start && !demuxer->direct_url && params->timestamp > 0
++            && demuxer->ctx->iformat && !strcmp( demuxer->ctx->iformat->name, "asf" ))
++    {
++        for (i = 0; i < demuxer->stream_count; i++)
++            if (asf_stream_is_av( demuxer, i ) && demuxer->streams[i].timestamp_base_set) break;
++        if (i == (int)demuxer->stream_count) asf_decide_bases_from_start( demuxer );
++    }
++
+     if (!(status = raw_mpegvideo_seek( demuxer, params->timestamp )))
+         goto done;
+     if (status != STATUS_NOT_SUPPORTED)
+@@ -2021,19 +2934,33 @@ static NTSTATUS demuxer_seek_impl( void *arg )
+     }
+ done:
+     demuxer->cancelled_read_pending_recovery = FALSE;
++    demuxer->at_start = !params->timestamp;
+     demuxer->input_eofs = 0;
+     demuxer->empty_input_packets = 0;
+     for (i = 0; i < demuxer->stream_count; i++)
+     {
+         av_bsf_flush( demuxer->streams[i].filter );
+         demuxer->streams[i].eos = FALSE;
+-        /* An established identity mapping stays valid after seek. Preserve
+-         * the existing reset policy for a nonzero startup correction. */
+-        if (demuxer->streams[i].timestamp_base)
++        /* A seek to the start decides every base again, as the open did. Elsewhere, see
++         * get_seek_bases(); other streams keep an identity base and decide a nonzero one again. */
++        if (!params->timestamp)
++        {
++            demuxer->streams[i].timestamp_base = 0;
++            demuxer->streams[i].timestamp_base_set = FALSE;
++        }
++        else if (stream_shares_base( demuxer, i )
++                && (bases = get_seek_bases( demuxer, params->timestamp )) != SEEK_BASES_KEEP_IDENTITY)
++        {
++            demuxer->streams[i].timestamp_base = 0;
++            demuxer->streams[i].timestamp_base_set = bases == SEEK_BASES_IDENTITY;
++            if (bases == SEEK_BASES_IDENTITY) identity = TRUE;
++        }
++        else if (demuxer->streams[i].timestamp_base)
+         {
+             demuxer->streams[i].timestamp_base = 0;
+             demuxer->streams[i].timestamp_base_set = FALSE;
+         }
++        demuxer->streams[i].seeked_away = !!params->timestamp;
+         demuxer->streams[i].last_pts = INT64_MIN;
+         demuxer->streams[i].next_pts = INT64_MIN;
+         demuxer->streams[i].final_last_pts = INT64_MIN;
+@@ -2047,6 +2974,9 @@ done:
+     demuxer->hls_epoch = 0;
+     av_packet_free( &demuxer->last_packet );
+     demuxer->last_stream = NULL;
++    /* Only ASF rebases a stream at the seek: with an identity base on every audio and video stream,
++     * the streams keep the container's times. */
++    if (demuxer->ctx->iformat && strstr( demuxer->ctx->iformat->name, "asf" )) demuxer->shared_clock = identity;
+ 
+     /* MOV defers the HTTP Range reopen until its first packet read.  Validate
+      * that read before reporting a completed seek and retain the packet for
+@@ -2072,12 +3002,10 @@ done:
+             /* An unknown-duration seek may legitimately land at EOF.  Let the
+              * normal read path publish EOS instead of making Start fail. A
+              * known-duration premature EOF is a truncated network response. */
+-            if (status == STATUS_END_OF_FILE)
+-                return demuxer->duration <= 0 ? STATUS_SUCCESS
+-                        : STATUS_CONNECTION_DISCONNECTED;
+-            return status;
++            if (status != STATUS_END_OF_FILE) return status;
++            if (demuxer->duration > 0) return STATUS_CONNECTION_DISCONNECTED;
+         }
+-        demuxer->last_packet = packet;
++        else demuxer->last_packet = packet;
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -2144,6 +3072,8 @@ NTSTATUS demuxer_stream_type( void *arg )
+     AVRational fps;
+ 
+     if (params->stream >= demuxer->stream_count) return STATUS_INVALID_PARAMETER;
++    /* The media source does not expose a stream without a type. */
++    if (demuxer->streams[params->stream].unused_variant) return STATUS_NOT_SUPPORTED;
+     stream = demuxer->ctx->streams[params->stream];
+     par = demuxer->streams[params->stream].hevc_type;
+     if (!par) par = demuxer->streams[params->stream].filter->par_out;
+diff --git a/dlls/winedmo/unix_transform.c b/dlls/winedmo/unix_transform.c
+index 37cf61d909e4da6c47f93323f9bb6d180cf70d75..94f2d72117811a3c5641e294929b4470302031ef 100644
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -112,6 +112,7 @@ struct unix_transform
+     INT64               max_video_input_delta;
+     INT64               last_video_pts;   /* last emitted video pts, kept monotonic across decoder reordering */
+     INT64               last_video_duration;
++    INT64               video_restart_pts; /* where the stream started again on a decoder that was not flushed, or INT64_MIN */
+     INT64               video_input_anchor_pts; /* first input pts for the current video clip/segment */
+     INT64               video_pts_offset; /* startup offset to subtract from decoded video pts for late first frames */
+     unsigned int        video_trace_count;
+@@ -1226,6 +1227,11 @@ NTSTATUS transform_push_input( void *arg )
+     t->packet->duration = params->duration != INT64_MIN ? params->duration : 0;
+     if (!t->is_audio)
+     {
++        if (t->last_video_input_pts == INT64_MIN)
++            t->video_restart_pts = INT64_MIN;
++        else if (params->flags & WINEDMO_SAMPLE_FLAG_STREAM_START)
++            t->video_restart_pts = params->pts - (t->video_pts_offset != INT64_MIN ? t->video_pts_offset : 0);
++
+         if (params->pts != INT64_MIN && t->last_video_input_pts != INT64_MIN
+                 && params->pts > t->last_video_input_pts)
+         {
+@@ -1583,7 +1589,9 @@ NTSTATUS transform_get_output( void *arg )
+             {
+                 INT64 expected = t->last_video_pts + params->duration;
+ 
++                /* The first step to where the stream started again is not a jump. */
+                 if (video_pts <= t->last_video_pts || (t->avctx->codec_id == AV_CODEC_ID_VC1
++                        && t->last_video_pts >= t->video_restart_pts
+                         && video_pts > expected + params->duration * 2))
+                     video_pts = expected;
+             }
+@@ -1592,6 +1600,9 @@ NTSTATUS transform_get_output( void *arg )
+             {
+                 t->last_video_pts = video_pts;
+                 t->last_video_duration = params->duration;
++                /* A frame held for reordering since before the restart is shown right before it. */
++                if (params->duration > 0 && video_pts + params->duration * 3 < t->video_restart_pts)
++                    params->pts = t->video_restart_pts - params->duration;
+             }
+         }
+ 
+diff --git a/dlls/winedmo/unixlib.c b/dlls/winedmo/unixlib.c
+index 7e478ca429a4a4468804403de8a112200dbba91f..4066f01fde71c4f4ee4c3fff2aff353409120917 100644
+--- a/dlls/winedmo/unixlib.c
++++ b/dlls/winedmo/unixlib.c
+@@ -232,12 +232,14 @@ static NTSTATUS wow64_demuxer_create( void *arg )
+         char mime_type[256];
+         UINT32 stream_count;
+         INT64 duration;
++        UINT32 flags;
+     } *params32 = arg;
+     struct demuxer_create_params params;
+     NTSTATUS status;
+ 
+     params.url = UintToPtr( params32->url );
+     params.context = UintToPtr( params32->context );
++    params.flags = params32->flags;
+     if ((status = demuxer_create( &params ))) return status;
+     params32->demuxer = params.demuxer;
+     memcpy( params32->mime_type, params.mime_type, 256 );
+diff --git a/dlls/winedmo/unixlib.h b/dlls/winedmo/unixlib.h
+index f03de6df2469fd0430e11411e92c87341542dfe8..9beb88cbcdc0525f5fd60cbbefd1d5857e230c22 100644
+--- a/dlls/winedmo/unixlib.h
++++ b/dlls/winedmo/unixlib.h
+@@ -112,8 +112,12 @@ struct demuxer_create_params
+     char mime_type[256];
+     UINT32 stream_count;
+     INT64 duration;
++    UINT32 flags;
+ };
+ 
++/* The URL alone is the source: only the media source's scheme handler creates such a demuxer. */
++#define DEMUXER_CREATE_URL_OWNED 0x1
++
+ struct demuxer_destroy_params
+ {
+     struct winedmo_demuxer demuxer;
+diff --git a/dlls/winedmo/video_decoder.c b/dlls/winedmo/video_decoder.c
+index 15713813ef230c766a668de38aa92cb581dc544b..51111f69d0b583f5904bb4de8742b6880d9843ff 100644
+--- a/dlls/winedmo/video_decoder.c
++++ b/dlls/winedmo/video_decoder.c
+@@ -125,6 +125,8 @@ struct video_decoder
+     UINT64 sample_time;
+     /* the last input timestamp, INT64_MIN when none */
+     LONGLONG last_input_time;
++    /* the stream started and no timed input was taken since */
++    BOOL stream_start;
+     IMFMediaType *input_type;
+     MFT_INPUT_STREAM_INFO input_info;
+     IMFMediaType *output_type;
+@@ -1208,6 +1210,7 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
+         return winedmo_transform_flush(decoder->winedmo_transform) ? E_FAIL : S_OK;
+ 
+     case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
++        decoder->stream_start = TRUE;
+         decoder->sample_time = -1;
+         decoder->last_input_time = INT64_MIN;
+         decoder->last_output_pts = INT64_MIN;
+@@ -1261,6 +1264,8 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
+         push_flags |= WINEDMO_SAMPLE_FLAG_SYNC_POINT;
+     if (SUCCEEDED(IMFSample_GetUINT32(sample, &MFSampleExtension_Discontinuity, &value)) && value)
+         push_flags |= WINEDMO_SAMPLE_FLAG_DISCONTINUITY;
++    if (decoder->stream_start && size && time != INT64_MIN)
++        push_flags |= WINEDMO_SAMPLE_FLAG_STREAM_START;
+ 
+     /* Also compared with the previous input: the output time (pts + duration) runs ahead after a
+      * gap in the stream's timestamps (a WMV frame lasting up to the largest input delta seen),
+@@ -1282,6 +1287,7 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
+     IMFMediaBuffer_Release(buffer);
+ 
+     if (status == STATUS_DEVICE_BUSY) return MF_E_NOTACCEPTING;
++    if (push_flags & WINEDMO_SAMPLE_FLAG_STREAM_START) decoder->stream_start = FALSE;
+     return status ? E_FAIL : S_OK;
+ }
+ 
+diff --git a/dlls/winedmo/winedmo.rgs b/dlls/winedmo/winedmo.rgs
+index da2cbeadd242e947d293de4f6cf6afac57c81f46..d1caf599ebfcb0ca0648b420b8ce05b9ff2abe98 100644
+--- a/dlls/winedmo/winedmo.rgs
++++ b/dlls/winedmo/winedmo.rgs
+@@ -78,6 +78,14 @@ HKLM
+                     {
+                         val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
+                     }
++                    'rtmp:'
++                    {
++                        val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
++                    }
++                    'rtmps:'
++                    {
++                        val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
++                    }
+                 }
+             }
+         }
+diff --git a/dlls/winedmo/winedmo_private.h b/dlls/winedmo/winedmo_private.h
+index f168d628810212da52314486bddd01c4f3a74ca9..fbc12e014fcce4d38caa57e18560d0e6797fc9ab 100644
+--- a/dlls/winedmo/winedmo_private.h
++++ b/dlls/winedmo/winedmo_private.h
+@@ -116,6 +116,10 @@ void winedmo_sample_release(struct winedmo_sample *winedmo_sample);
+ HRESULT winedmo_byte_stream_handler_create(REFIID riid, void **obj);
+ 
+ struct winedmo_demuxer;
++struct winedmo_stream;
++/* Internal MF route; url_owned means the URL alone is the source, as the scheme handler opens it. */
++NTSTATUS winedmo_demuxer_create_source(const WCHAR *url, struct winedmo_stream *stream, UINT64 stream_size, INT64 *duration,
++        UINT *stream_count, WCHAR *mime_type, struct winedmo_demuxer *demuxer, BOOL url_owned);
+ /* Internal MF route; the exported DMO read keeps its single legacy timestamp. */
+ NTSTATUS winedmo_demuxer_read_timed(struct winedmo_demuxer demuxer, UINT *stream,
+         DMO_OUTPUT_DATA_BUFFER *buffer, UINT *buffer_size, INT64 *pts, INT64 *dts);
+diff --git a/include/wine/mforigin.h b/include/wine/mforigin.h
+index cfe5ec20d49be93a5b89329b99e75560bd91058e..727dd68b7c92b83083e07f5a1d7d3a7756e2d04d 100644
+--- a/include/wine/mforigin.h
++++ b/include/wine/mforigin.h
+@@ -10,6 +10,17 @@
+ DEFINE_GUID(MF_WINE_PD_PRESENTATION_ORIGIN, 0xf5604b90, 0xe493, 0x48ba,
+         0x94, 0x9c, 0x72, 0x3f, 0xb1, 0x3a, 0x5e, 0x2d);
+ 
++/* UINT32, 1 on the presentation descriptor of a source whose audio and video samples, after a seek
++ * to a time, carry the source's own times on one common clock. Absent when that is not known. */
++DEFINE_GUID(MF_WINE_PD_SHARED_CLOCK, 0x7d2214ec, 0x264b, 0x408d,
++        0x97, 0xb7, 0x92, 0x86, 0xdb, 0x2a, 0xc8, 0xf6);
++
++/* UINT32, 1 on the MESourceStarted or MESourceSeeked event of a seek after which the audio and video
++ * samples carry the source's own times on one common clock, from a source whose presentation
++ * descriptor cannot say so for every seek. The event's VT_I8 value is the seek's position. */
++DEFINE_GUID(MF_WINE_EVENT_SEEK_STREAMS_TIMELINE, 0xbceb4836, 0x18d5, 0x4c50,
++        0xa2, 0xca, 0xa1, 0xa9, 0x5f, 0x97, 0xd1, 0xe8);
++
+ enum wine_mf_origin_coordinates
+ {
+     WINE_MF_ORIGIN_UNKNOWN,
+diff --git a/include/wine/winedmo.h b/include/wine/winedmo.h
+index 6d02e0bfae9528918a83b30acd7e511d9435d57e..cc4e1272128301ca18561945d5d013e872793c57 100644
+--- a/include/wine/winedmo.h
++++ b/include/wine/winedmo.h
+@@ -48,10 +48,13 @@ struct wine_mf_presentation_origin;
+ #define WINEDMO_DEMUXER_FLAG_SEEKABLE 0x00000001
+ /* Reading on is known to reach end of file: a self-contained file, a sized progressive response, a finished playlist. */
+ #define WINEDMO_DEMUXER_FLAG_FINITE   0x00000002
++/* After a seek every audio and video stream carries the container's own times. Decided at open, on ASF by the last seek. */
++#define WINEDMO_DEMUXER_FLAG_SHARED_CLOCK 0x00000004
+ 
+ /* Flags for winedmo_transform_push_input */
+ #define WINEDMO_SAMPLE_FLAG_SYNC_POINT      0x01
+ #define WINEDMO_SAMPLE_FLAG_DISCONTINUITY   0x02
++#define WINEDMO_SAMPLE_FLAG_STREAM_START    0x10  /* first timed input since the stream started, maybe without a flush */
+ /* Flags returned by winedmo_transform_get_output */
+ #define WINEDMO_SAMPLE_FLAG_INCOMPLETE      0x04  /* more output pending without new input */
+ #define WINEDMO_SAMPLE_FLAG_FORMAT_CHANGED  0x08  /* output format changed; call get_output_format */

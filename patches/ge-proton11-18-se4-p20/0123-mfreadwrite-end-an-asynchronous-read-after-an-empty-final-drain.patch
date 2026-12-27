@@ -1,0 +1,43 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: end an asynchronous read after an empty final drain
+
+At the end of a stream, source_reader_drain_requests() answers the
+requests that are pending: with the samples the transforms still hold,
+then with MF_SOURCE_READERF_ENDOFSTREAM. Its loop stops after any drain
+pass that queues no response, before the top of the loop checks again
+whether the last transform is drained.
+
+When the final drain gives nothing, that one pass takes the transform
+from ready to drained and queues no response. That is the case, for
+example, for an audio decoder that holds no frame at the end (AAC, MP3,
+FLAC) and for a video decoder without delayed frames. An asynchronous
+reader's pending request then gets no answer: OnReadSample() is never
+called with the end of the stream, and the request stays counted, so a
+later asynchronous SetCurrentPosition() fails with MF_E_INVALIDREQUEST.
+A synchronous reader is woken and finds the end of the stream itself.
+
+A pass without a response now stops the loop only while the transforms
+are not drained. A pass that drained the last transform goes round once
+more, and the top of the loop answers every remaining request with the
+end of the stream. A drain failure, a pass without progress on a
+transform that is not drained, and the synchronous reader stop the loop
+as before.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -1487,8 +1487,12 @@
+             break;
+         }
+ 
++        /* A pass that queued nothing but drained the last transform still ends the stream: the
++         * loop top answers the remaining requests with EOS. A pass that queued nothing and left
++         * the transforms undrained stops here, as before. */
+         responses = stream->responses;
+-        if (FAILED(hr = source_reader_drain_stream(reader, stream)) || stream->responses == responses
++        if (FAILED(hr = source_reader_drain_stream(reader, stream))
++                || (stream->responses == responses && !source_reader_transforms_drained(stream))
+                 || !reader->async_callback)
+             break;
+     }

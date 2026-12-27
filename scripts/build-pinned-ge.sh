@@ -22,6 +22,7 @@ STREAM_LOG="${PINNED_GE_STREAM_LOG:-1}"
 NICE_LEVEL="${PINNED_GE_NICE:-19}"
 SCHEDULE_PRODUCT=""
 RESUME=0
+WINE_CONFIGURE_ONLY=0
 FRESH_SETUP_RECEIPT=""
 
 usage() {
@@ -42,6 +43,10 @@ Options:
   --ninja-jobs N    jobs per component (default comes from selected config)
   --resume           reuse a separately fingerprinted existing configure result
   --fresh-setup-receipt FILE  successful fresh Wine generation/consumer gate (required)
+  --wine-configure-only  configure Wine for both architectures in a new build
+                    directory and stop: no Wine build, no package. The receipt is
+                    made from that directory (scripts/make-wine-receipt.sh), so
+                    this mode takes none, and a build never continues in it.
   --config FILE     pinned config (default: active exact snapshot)
   --series FILE     project patch series (use the archived series for historical pins)
   -h, --help        show this help
@@ -91,6 +96,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --resume)
       RESUME=1
+      shift
+      ;;
+    --wine-configure-only)
+      WINE_CONFIGURE_ONLY=1
       shift
       ;;
     --fresh-setup-receipt)
@@ -187,14 +196,21 @@ require_prefetched_build_contrib "$CONTRIB_MANIFEST"
 
 # Standing fresh-generation gate: required for every pin, including resumes.
 # Component objects built from retained Makefiles cannot substitute for it.
-[[ -n "$FRESH_SETUP_RECEIPT" ]] \
-  || pinned_ge_fail "--fresh-setup-receipt FILE is required: run the fresh Wine configure/makedep and both-architecture consumer gate before building"
-python3 "$ROOT_DIR/scripts/verify-wine-fresh-setup.py" \
-  --receipt "$FRESH_SETUP_RECEIPT" --wine-tree "$SOURCE_DIR/wine" \
-  --pin-id "$PIN_ID" --steamrt-image-id "$PIN_STEAMRT_IMAGE_ID" \
-  --series-digest "$(pinned_ge_series_digest "$ROOT_DIR/patches" "$PATCH_SERIES")"
-FRESH_SETUP_RECEIPT="$(realpath -e -- "$FRESH_SETUP_RECEIPT")"
-FRESH_SETUP_RECEIPT_SHA256="$(pinned_ge_sha256 "$FRESH_SETUP_RECEIPT")"
+# The one exception builds nothing that could be packaged: --wine-configure-only makes the inputs of the gate.
+if [[ "$WINE_CONFIGURE_ONLY" == 1 ]]; then
+  [[ -z "$FRESH_SETUP_RECEIPT" && "$RESUME" == 0 ]] \
+    || pinned_ge_fail "--wine-configure-only takes neither --fresh-setup-receipt nor --resume"
+  pinned_ge_require_absent_path "Wine configure directory" "$BUILD_DIR"
+else
+  [[ -n "$FRESH_SETUP_RECEIPT" ]] \
+    || pinned_ge_fail "--fresh-setup-receipt FILE is required: run the fresh Wine configure/makedep and both-architecture consumer gate before building"
+  python3 "$ROOT_DIR/scripts/verify-wine-fresh-setup.py" \
+    --receipt "$FRESH_SETUP_RECEIPT" --wine-tree "$SOURCE_DIR/wine" \
+    --pin-id "$PIN_ID" --steamrt-image-id "$PIN_STEAMRT_IMAGE_ID" \
+    --series-digest "$(pinned_ge_series_digest "$ROOT_DIR/patches" "$PATCH_SERIES")"
+  FRESH_SETUP_RECEIPT="$(realpath -e -- "$FRESH_SETUP_RECEIPT")"
+  FRESH_SETUP_RECEIPT_SHA256="$(pinned_ge_sha256 "$FRESH_SETUP_RECEIPT")"
+fi
 
 if [[ "${PINNED_GE_LOW_IMPACT_REEXEC:-0}" != 1 ]]; then
   export PINNED_GE_LOW_IMPACT_REEXEC=1
@@ -202,10 +218,14 @@ if [[ "${PINNED_GE_LOW_IMPACT_REEXEC:-0}" != 1 ]]; then
     --source "$SOURCE_DIR" --build-dir "$BUILD_DIR"
     --state-dir "$STATE_DIR" --cache-home "$CACHE_HOME"
     --series "$PATCH_SERIES"
-    --fresh-setup-receipt "$FRESH_SETUP_RECEIPT"
     --jobs "$JOBS" --make-jobs "$MAKE_JOBS"
     --ninja-jobs "$NINJA_JOBS" --config "$PINNED_GE_CONFIG_PATH"
   )
+  if [[ "$WINE_CONFIGURE_ONLY" == 1 ]]; then
+    REEXEC_ARGS+=(--wine-configure-only)
+  else
+    REEXEC_ARGS+=(--fresh-setup-receipt "$FRESH_SETUP_RECEIPT")
+  fi
   [[ "$RESUME" == 0 ]] || REEXEC_ARGS+=(--resume)
   if command -v ionice >/dev/null 2>&1; then
     exec ionice -c 3 nice -n "$NICE_LEVEL" bash \
@@ -311,6 +331,16 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
   require_state ffmpeg_security_tls_version_blob \
     "$PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB"
   pinned_ge_require_ffmpeg_playback_state "$STATE_FILE"
+  if pinned_ge_ffmpeg_crypto_module_absent; then
+    # SE4-P20 on GE-Proton11-19: no crypto build module, no audit; pinned_ge_require_prepared_ffmpeg_crypto_build_provenance
+    # checks GE's Makefile.in below.
+    [[ ! -e "$FFMPEG_CRYPTO_BUILD_AUDIT" && ! -L "$FFMPEG_CRYPTO_BUILD_AUDIT" ]] \
+      || pinned_ge_fail "an FFmpeg crypto-build audit exists, but the pin applies no crypto build module"
+    require_state ffmpeg_crypto_module absent
+    if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+      require_state ffmpeg_ge_extra_protocols "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS"
+    fi
+  else
   [[ -f "$FFMPEG_CRYPTO_BUILD_AUDIT" \
       && ! -L "$FFMPEG_CRYPTO_BUILD_AUDIT" ]] \
     || pinned_ge_fail "FFmpeg crypto-build audit is absent"
@@ -326,6 +356,7 @@ if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
     "$(pinned_ge_sha256 "$FFMPEG_CRYPTO_BUILD_AUDIT")"
   require_state ffmpeg_crypto_build_makefile_blob \
     "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB"
+  fi
 fi
 
 require_state upstream_rules_meson_sha256 "$PIN_RULES_MESON_SHA256"
@@ -352,9 +383,6 @@ require_state dxvk_repo_state_sha256 \
   "$(pinned_ge_repo_state_digest "$SOURCE_DIR/dxvk")"
 require_state protonfixes_repo_state_sha256 \
   "$(pinned_ge_repo_state_digest "$SOURCE_DIR/protonfixes")"
-# Dual DXVK: the exported legacy tree is outside the root state digest (it is in
-# .git/info/exclude), so it is re-hashed here against the pin and the state.
-pinned_ge_require_dxvk_legacy_state "$SOURCE_DIR" "$STATE_FILE"
 if [[ -n "$PROTON_LAUNCHER_PATCHES" ]]; then
   pinned_ge_require_launcher_patches_reversible "$SOURCE_DIR"
 else
@@ -436,12 +464,8 @@ ge_media_cleanup_audit_sha256="$(pinned_ge_state_value \
 git -C "$SOURCE_DIR" diff --check
 git -C "$SOURCE_DIR/dxvk" diff --check
 git -C "$SOURCE_DIR/protonfixes" diff --check
-"$ROOT_DIR/scripts/audit-patched-wine.sh" --require-alpha-series \
-  --require-a311-series \
-  --require-a312-series \
-  --series "$PATCH_SERIES" \
-  --wine-tree "$SOURCE_DIR/wine" \
-  >/dev/null
+# The Wine tree is audited once, at prepare: wine-source-audit.tsv (source_audit_sha256) and the Wine tree's state digest
+# (wine_repo_state_sha256) were both checked against the prepared state above, so the tree is the audited one.
 if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
   "$ROOT_DIR/scripts/audit-ffmpeg-source.sh" --source "$SOURCE_DIR" \
     --require-security-series >/dev/null
@@ -505,7 +529,9 @@ export CARGO_BUILD_JOBS="$NINJA_JOBS"
 export CMAKE_BUILD_PARALLEL_LEVEL="$NINJA_JOBS"
 export NIX_BUILD_CORES="$NINJA_JOBS"
 
-LOG_FILE="$ROOT_DIR/logs/$PIN_ID/build-redist.log"
+LOG_TARGET=redist
+[[ "$WINE_CONFIGURE_ONLY" == 0 ]] || LOG_TARGET=wine-configure
+LOG_FILE="$ROOT_DIR/logs/$PIN_ID/build-$LOG_TARGET.log"
 HOST_BASH="$(command -v bash)"
 pinned_ge_require_safe_absolute_path "host Bash" "$HOST_BASH"
 [[ -x "$HOST_BASH" ]] \
@@ -572,10 +598,6 @@ write_build_invocation() {
     fi
     printf 'proton_launcher_patch_sha256\t%s\n' \
       "$(pinned_ge_launcher_patch_sha256)"
-    if pinned_ge_dxvk_legacy_enabled; then
-      pinned_ge_dxvk_legacy_records \
-        "$(pinned_ge_state_value "$STATE_FILE" dxvk_legacy_source_sha256)"
-    fi
     if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
       printf 'ffmpeg_security_fix_commits\t%s\n' \
         "$PIN_FFMPEG_SECURITY_FIX_COMMITS"
@@ -596,6 +618,11 @@ write_build_invocation() {
       printf 'ffmpeg_security_tls_version_blob\t%s\n' \
         "$PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB"
       pinned_ge_ffmpeg_playback_records
+      if pinned_ge_ffmpeg_crypto_module_absent; then
+        printf 'ffmpeg_crypto_module\tabsent\n'   # SE4-P20 on GE-Proton11-19
+        [[ -z "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]] \
+          || printf 'ffmpeg_ge_extra_protocols\t%s\n' "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS"
+      else
       printf 'ffmpeg_crypto_build_origin\t%s\n' \
         "$PIN_FFMPEG_CRYPTO_BUILD_ORIGIN"
       printf 'ffmpeg_crypto_build_patch_sha256\t%s\n' \
@@ -610,6 +637,7 @@ write_build_invocation() {
           ffmpeg_crypto_build_audit_sha256)"
       printf 'ffmpeg_crypto_build_makefile_blob\t%s\n' \
         "$PIN_FFMPEG_CRYPTO_BUILD_MAKEFILE_BLOB"
+      fi
     fi
     printf 'rtsp_hook_order\tafter-ge-video-rework-before-autoreconf\n'
     if [[ -z "${PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256:-}" ]]; then
@@ -1242,6 +1270,9 @@ if [[ "$RESUME" == 1 ]]; then
     || pinned_ge_fail "resume must use the same host Bash as the original invocation"
   pinned_ge_require_configure_state \
     "$SOURCE_DIR" "$BUILD_DIR" "$STATE_DIR" "$INVOCATION_FILE" "$CACHE_HOME"
+elif [[ "$WINE_CONFIGURE_ONLY" == 1 ]]; then
+  # The state directory keeps no record of this directory: a record would block or mislead the real build.
+  printf 'Wine configure only: %s\n' "$BUILD_DIR"
 else
   [[ ! -e "$INVOCATION_FILE" ]] \
     || pinned_ge_fail \
@@ -1265,9 +1296,13 @@ run_build() {
       --target-arch=x86_64 \
       --container-engine=podman \
       --proton-sdk-image="$PIN_STEAMRT_IMAGE"
-    pinned_ge_write_configure_state \
-      "$SOURCE_DIR" "$BUILD_DIR" "$STATE_DIR" "$INVOCATION_FILE" \
-      fresh-configure "$CACHE_HOME" none >/dev/null
+    if [[ "$WINE_CONFIGURE_ONLY" == 1 ]]; then
+      pinned_ge_validate_configured_build_makefile "$SOURCE_DIR" "$BUILD_DIR" >/dev/null
+    else
+      pinned_ge_write_configure_state \
+        "$SOURCE_DIR" "$BUILD_DIR" "$STATE_DIR" "$INVOCATION_FILE" \
+        fresh-configure "$CACHE_HOME" none >/dev/null
+    fi
   else
     printf 'Reusing verified configure result: %s\n' "$CONFIGURE_STATE"
   fi
@@ -1298,6 +1333,13 @@ run_build() {
       $'\tif [ "$(ENABLE_CCACHE)" = "1" ]; then mkdir -p $(CCACHE_DIR); fi' \
       $'\tmkdir -p $(CARGO_HOME)' \
       $'\t$(DOCKER_BASE) $(MAKE) -j$(J) $(filter -j%,$(MAKEFLAGS)) -f $(firstword $(MAKEFILE_LIST)) $(MFLAGS) $(MAKEOVERRIDES) CONTAINER=1 all-source'
+    # Both goals go to one container. As two host goals they would run in two, at the same time and in the same directory.
+    [[ "$WINE_CONFIGURE_ONLY" == 0 ]] || printf '%s\n' \
+      '.PHONY: pinned-wine-configure' \
+      'pinned-wine-configure:' \
+      $'\tif [ "$(ENABLE_CCACHE)" = "1" ]; then mkdir -p $(CCACHE_DIR); fi' \
+      $'\tmkdir -p $(CARGO_HOME)' \
+      $'\t$(DOCKER_BASE) $(MAKE) -j$(J) $(filter -j%,$(MAKEFLAGS)) -f $(firstword $(MAKEFILE_LIST)) $(MFLAGS) $(MAKEOVERRIDES) CONTAINER=1 wine-x86_64-configure wine-i386-configure'
   } >"$host_shell_makefile"
 
   # GE's Makefile intentionally uses /bin/bash inside SteamRT. NixOS has no
@@ -1347,9 +1389,34 @@ run_build() {
     configure_piper_phonemize_offline_inputs
   fi
   make_target=redist
+  [[ "$WINE_CONFIGURE_ONLY" == 0 ]] || make_target=pinned-wine-configure
   pinned_ge_require_directory_or_absent \
     "redist staging directory" "$REDIST_WORK_DIR"
   make "${make_args[@]}" "$make_target"
+}
+
+# The end of --wine-configure-only: both configure steps are done, nothing is packaged. The record says which prepared source the
+# directory belongs to, and only a finished directory has it.
+finish_wine_configure() {
+  local arch path record="$BUILD_DIR/wine-configure.tsv"
+
+  for arch in x86_64 i386; do
+    for path in ".wine-$arch-configure" "obj-wine-$arch/config.log"; do
+      [[ -f "$BUILD_DIR/$path" && ! -L "$BUILD_DIR/$path" ]] \
+        || pinned_ge_fail "the Wine configure step ended without $path"
+    done
+  done
+  for path in "$TOOL_DIR" "$ARCHIVE" "$REDIST_WORK_DIR"; do
+    pinned_ge_require_absent_path "package output after a configure-only run" "$path"
+  done
+  {
+    printf 'wine_configure_version\t1\n'
+    printf 'pin_id\t%s\n' "$PIN_ID"
+    printf 'patch_series_digest\t%s\n' "$(pinned_ge_state_value "$STATE_FILE" patch_series_digest)"
+    printf 'wine_repo_state_sha256\t%s\n' "$(pinned_ge_state_value "$STATE_FILE" wine_repo_state_sha256)"
+    printf 'source_path\t%s\n' "$SOURCE_DIR"
+  } >"$record"
+  printf 'Wine is configured for x86_64 and i386: %s\nNothing was packaged or installed.\n' "$BUILD_DIR"
 }
 
 normalize_proton_version_metadata() {
@@ -1388,6 +1455,8 @@ write_artifact_provenance() {
     || pinned_ge_fail "refusing symlinked artifact provenance file"
 
   {
+    printf 'Pin: %s\n' "$PIN_ID"
+    printf 'Pin file SHA-256: %s\n' "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")"
     printf 'Build name: %s\n' "$PIN_BUILD_NAME"
     printf 'Snapshot kind: %s\n' "$PIN_KIND"
     printf 'GE source: %s\n' "$PIN_SOURCE_URL"
@@ -1399,6 +1468,10 @@ write_artifact_provenance() {
     printf 'SteamRT image ID: %s\n' "$PIN_STEAMRT_IMAGE_ID"
     printf 'Wine patch-series SHA-256: %s\n' \
       "$(pinned_ge_state_value "$STATE_FILE" patch_series_digest)"
+    printf 'Prepared source-state SHA-256: %s\n' \
+      "$(pinned_ge_state_value "$STATE_FILE" root_repo_state_sha256)"
+    printf 'Wine patched source-state SHA-256: %s\n' \
+      "$(pinned_ge_state_value "$STATE_FILE" wine_repo_state_sha256)"
     printf 'Proton launcher patch SHA-256: %s\n' \
       "$(pinned_ge_launcher_patch_sha256)"
     if [[ "$PIN_SCHEMA_VERSION" == 5 ]]; then
@@ -1412,11 +1485,18 @@ write_artifact_provenance() {
           ffmpeg_security_patch_audit_sha256)"
       printf 'FFmpeg patched source-state SHA-256: %s\n' \
         "$(pinned_ge_state_value "$STATE_FILE" ffmpeg_repo_state_sha256)"
+      if pinned_ge_ffmpeg_crypto_module_absent; then
+        printf 'FFmpeg crypto build module: absent (GE Makefile.in enables the crypto protocol)\n'
+        if [[ -n "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" ]]; then
+          printf 'FFmpeg protocols added by GE Makefile.in: %s\n' "$PIN_FFMPEG_GE_EXTRA_PROTOCOLS"
+        fi
+      else
       printf 'FFmpeg crypto-build patch SHA-256: %s\n' \
         "$PIN_FFMPEG_CRYPTO_BUILD_PATCH_SHA256"
       printf 'FFmpeg crypto-build audit SHA-256: %s\n' \
         "$(pinned_ge_state_value "$STATE_FILE" \
           ffmpeg_crypto_build_audit_sha256)"
+      fi
     fi
     if [[ -n "${PIN_FFMPEG_RTSPS_PATCH_SHA256:-}" ]]; then
       printf 'FFmpeg secure-RTSP companion SHA-256: %s\n' "$PIN_FFMPEG_RTSPS_PATCH_SHA256"
@@ -1442,6 +1522,9 @@ write_artifact_provenance() {
     if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
       printf 'FFmpeg exports companion SHA-256: %s\n' "$PIN_FFMPEG_EXPORTS_PATCH_SHA256"
     fi
+    if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
+      printf 'FFmpeg HLS and RTMP companion SHA-256: %s\n' "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256"
+    fi
     if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
       printf 'GE patches skipped by the pin (path:SHA-256): %s\n' "$PIN_GE_SKIP_PATCHES"
       skip_forms="$(pinned_ge_ge_skip_forms_value "$GENERATED_DRIVER")"
@@ -1456,13 +1539,6 @@ write_artifact_provenance() {
       printf 'GE patch-overlap audit SHA-256: %s\n' \
         "$(pinned_ge_state_value "$STATE_FILE" \
           ge_patch_overlap_audit_sha256)"
-    fi
-    if pinned_ge_dxvk_legacy_enabled; then
-      printf 'DXVK legacy commit: %s\n' "$PIN_DXVK_LEGACY_COMMIT"
-      printf 'DXVK legacy source SHA-256: %s\n' \
-        "$(pinned_ge_state_value "$STATE_FILE" dxvk_legacy_source_sha256)"
-      printf 'DXVK legacy build-module SHA-256: %s\n' \
-        "$PIN_DXVK_LEGACY_MAKEFILE_PATCH_SHA256"
     fi
     printf 'Package release: 0 (local game-test artifact)\n'
     printf 'Project GStreamer payload: none\n'
@@ -1493,6 +1569,10 @@ normalize_redist_permissions() {
   # cannot silently reintroduce a world-writable file or directory.
   find "$TOOL_DIR" \( -type f -o -type d \) -perm /0022 \
     -exec chmod go-w -- {} +
+
+  # Nothing changes the tool directory after this point. Record every file in it, inside the package and in the state directory.
+  python3 -I "$ROOT_DIR/scripts/check-package-identity.py" "$TOOL_DIR" --write-list --state "$STATE_DIR" \
+    || pinned_ge_fail "could not record the files of the finished package"
 
   archive_tmp="$(mktemp "$BUILD_DIR/.${PIN_BUILD_NAME}.tar.gz.XXXXXX")"
   if ! tar --sort=name --owner=0 --group=0 --numeric-owner \
@@ -1533,15 +1613,19 @@ printf 'Scheduling: nice %s%s\n' "$NICE_LEVEL" \
   "$(command -v ionice >/dev/null 2>&1 && printf ', idle I/O' || true)"
 printf 'PACKAGE_RELEASE: 0 (game-test only)\n'
 printf 'Log: %s\n' "$LOG_FILE"
-printf '\n=== %s pin=%s mode=%s global_jobs=%s make_jobs=%s ninja_jobs=%s target=redist ===\n' \
+printf '\n=== %s pin=%s mode=%s global_jobs=%s make_jobs=%s ninja_jobs=%s target=%s ===\n' \
   "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$PIN_ID" \
   "$([[ "$RESUME" == 1 ]] && printf resume || printf fresh)" "$JOBS" \
-  "$MAKE_JOBS" "$NINJA_JOBS" >>"$LOG_FILE"
+  "$MAKE_JOBS" "$NINJA_JOBS" "$LOG_TARGET" >>"$LOG_FILE"
 
 if [[ "$STREAM_LOG" == 1 ]]; then
   run_build 2>&1 | tee -a "$LOG_FILE"
 else
   run_build >>"$LOG_FILE" 2>&1
+fi
+if [[ "$WINE_CONFIGURE_ONLY" == 1 ]]; then
+  finish_wine_configure
+  exit 0
 fi
 
 normalize_proton_version_metadata

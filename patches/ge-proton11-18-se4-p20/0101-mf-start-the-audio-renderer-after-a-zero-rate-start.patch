@@ -1,0 +1,81 @@
+Subject: [SE4-P13] mf: start the audio renderer after a zero-rate start
+
+An application that calls IMFMediaEngine::Play() and right away seeks to the start (seen in a VRChat trace
+from July 2026: Play() + SetCurrentTimeEx(0) on a new engine, issued when its first frame is ready) could lose
+the start: one frame was shown, then the clock stayed at 0 for good, no audio was played (the audio renderer
+queued its first blocks and was never started), no error was raised, and a network source filled its queues
+and stopped reading.
+
+The path. A new source starts with a zero-rate preroll. When its sample has arrived, the engine pauses the
+session, and on MESessionPaused sets the rate to 1 and starts again. A seek that reaches the session between
+that Pause and MESessionPaused is processed before the rate change that MESessionPaused queues. So:
+1. the seek's Start restarts the paused session at rate 0, and the audio renderer's OnClockStart() at rate 0
+   marks its clock running without starting the audio client;
+2. the rate-1 Start that follows finds the session started and only restarts the clock, and the renderer's
+   OnClockStart() sees a running clock and does nothing;
+3. the audio client is never started, and the renderer is the presentation clock's time source, so the clock
+   stays at 0. No video frame after the preroll frame is ever due.
+An application that drives a Media Session itself reaches the same state with Start() at rate 0, SetRate(1)
+and Start() at the current position. A second case: on a session started at rate 0, a second Start() at rate 0
+(a seek at rate 0, which flushes the renderer) followed by SetRate(1) and Start() also leaves the client stopped.
+
+The renderer rule is upstream's: OnClockStart() starts the client only when the clock was not running, and not
+at all at rate 0. The project's earlier renderer patch added SAR_AUDIO_START_PENDING for a start that has to
+be repeated, but cleared it at rate 0, which is exactly this case.
+
+The change: at rate 0, audio_renderer_start_audio_client() keeps the start pending instead of clearing it.
+What that does on each renderer transition:
+  - OnClockStart() or OnClockRestart() at rate 0: the client is still not started (the function returns at
+    rate 0), and the start stays pending;
+  - OnClockStart() or OnClockRestart() at a nonzero rate with the start pending: the client is started, also
+    when the renderer's clock is already running. This is the fix;
+  - OnClockPause() and OnClockStop(): a successful stop clears the pending start, as before;
+  - OnClockSetRate(): stores the rate only, as before, so a change from rate 0 to 1 on a running clock with no
+    Start after it does not start the client (the engine always follows its rate change with a Start);
+  - a flush of a running client, and a failed IAudioClient_Start(), leave the start pending, as before.
+What it does not do: the media engine still performs the start seek, so the first frame keeps SE4-P7's timing
+(it often comes after the seek's restart). Only the lost start is fixed.
+
+Measurements on a test VM: loopback HTTP 360p, back-to-back opens of new engines, arms at the same time; lost =
+no first frame within 10 s of SetSource() and no error; or a clock that did not move more than 0.05 s from the
+seek position within 10 s of the first frame; or one that did, then advanced less than 0.1 s, with at most one
+new frame, in the next 2 s.
+  - SE4-P7 against SE4-P7 with only this change, 4 players x 130 starts, under the load of a concurrent build,
+    with a TEST-ONLY probe trigger that issues Play() and the seek 600 us after FIRSTFRAMEREADY from the probe's
+    own thread, so that the seek lands in the window:
+      SetCurrentTimeEx(0): lost 193/550 and 0/528;
+      SetCurrentTimeEx(5 s): lost 169/520 and 10/522. 8 of the 10 fell in one probe run that ended in a
+      software-GPU device-lost abort, which a rule set after this row voids as a whole: 3 of them show the
+      defect's signature (the clock frozen at the seek position with audio queued), 1 was frozen with no audio
+      queued, 2 were slow starts and 2 had no first frame. The other 2, in the 460 starts after that run,
+      had no first frame; none of those 460 shows the signature. SE4-P7 with an earlier version of this
+      patch, whose added engine code a 5 s seek does not reach, lost 50/523 at the same time, 12 of them
+      with the signature, and 0/520 at lower load.
+  - The same trigger with 1 player and SetCurrentTimeEx(0), on an earlier separate build of this change:
+    lost 21/80 and 0/80, the seek executed in 80/80.
+  - A Media Session with one audio stream into the renderer and no media engine, SE4-P7 against SE4-P7 with
+    only this change, 20 runs per row; the stream was never started while the rate was 0, in every run on both:
+      SetRate(0), Start(0), the scrub sample, 2 s, SetRate(1), Start() at the current position: the stream
+      started 0/20 (the clock stayed at 0.00) and 20/20;
+      the same with a second Start(2 s) at rate 0 before the rate change: 0/20 (the clock stayed at 2.00) and
+      20/20;
+      Pause() or Stop() right after the zero-rate Start(0), then SetRate(1) and Start(): 20/20 on both.
+Size: +3 -1, of which 2 comment lines.
+Builds: x86_64 and i386, -Werror, 0 warnings, against SE4-P7's object trees.
+---
+diff --git a/dlls/mf/sar.c b/dlls/mf/sar.c
+--- a/dlls/mf/sar.c
++++ b/dlls/mf/sar.c
+@@ -789,9 +789,11 @@
+     HRESULT hr = S_OK;
+     DWORD start;
+ 
++    /* A zero-rate start renders nothing. Keep the start pending: the session can restart a running clock at a nonzero
++     * rate without stopping or pausing it first, and that OnClockStart() must start the client. */
+     if (renderer->rate == 0.0f)
+     {
+-        renderer->flags &= ~SAR_AUDIO_START_PENDING;
++        renderer->flags |= SAR_AUDIO_START_PENDING;
+         return hr;
+     }
+ 

@@ -1,0 +1,94 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] mfreadwrite: keep an asynchronous seek made before the first read
+
+On an asynchronous reader whose source has not started yet,
+SetCurrentPosition() queues a seek command, and the seek command starts
+the source at the requested position. A ReadSample() queued behind it
+can run before MESourceStarted. The reader then still sees the source
+as stopped and starts it again, at 0. If the source handles both
+Start() calls, playback goes back to 0, possibly after a sample at the
+requested position. If it drops the seek's as superseded, playback
+simply starts at 0.
+
+This is the ordinary resume pattern: SetCurrentPosition() and
+ReadSample() called together from the application's thread, or both
+called from OnFlush() after a Flush().
+
+Remember the position when the seek command's Start() is accepted on a
+source the reader still sees as stopped, for the GUID_NULL time format
+and a VT_I8 position. A read that starts the source before
+MESourceStarted then starts it at that position instead of 0. It sends
+the same Start() as before, with the same selection, so a selection
+changed in the meantime still reaches the source. A read's own first
+Start(), with no seek before it, still starts at 0.
+
+Seeks on a started source and seeks with another time format or
+position type record nothing, and synchronous readers are unchanged.
+
+---
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -199,6 +199,8 @@
+     DWORD queue;
+     enum media_source_state source_state;
+     BOOL initial_start_pending;
++    BOOL first_seek_pending; /* an asynchronous seek's Start() was accepted before the reader saw the source start */
++    LONGLONG first_start_position; /* the position of the pending first Start(), a read's or a seek's */
+     HRESULT terminal_error;
+     struct media_stream *terminal_stream; /* the stream whose sample request set terminal_error, or NULL */
+     struct media_stream *streams;
+@@ -875,6 +877,7 @@
+     {
+         case MESourceStarted:
+             reader->initial_start_pending = FALSE;
++            reader->first_seek_pending = FALSE;
+             reader->source_state = SOURCE_STATE_STARTED;
+             reader->flags &= ~SOURCE_READER_SEEKING;
+             reader->next_stream_eos_index = 0;
+@@ -882,6 +885,7 @@
+             break;
+         case MESourceStopped:
+             reader->initial_start_pending = FALSE;
++            reader->first_seek_pending = FALSE;
+             reader->source_state = SOURCE_STATE_STOPPED;
+             reader->flags &= ~SOURCE_READER_SEEKING;
+             break;
+@@ -1609,6 +1613,7 @@
+         return;
+     reader->terminal_error = status;
+     reader->initial_start_pending = FALSE;
++    reader->first_seek_pending = FALSE;
+     reader->flags &= ~(SOURCE_READER_SEEKING | SOURCE_READER_ASYNC_SEEK_QUEUED);
+     for (i = 0; i < reader->stream_count; ++i)
+     {
+@@ -2069,7 +2074,14 @@
+     {
+         position.vt = reader->source_state == SOURCE_STATE_STARTED ? VT_EMPTY : VT_I8;
+         if (reader->source_state != SOURCE_STATE_STARTED)
++        {
++            /* While a first Start() is pending, start again at its position: an asynchronous
++             * seek may have started the source, and a Start() at 0 would replace that seek. */
++            if (reader->initial_start_pending || reader->first_seek_pending)
++                position.hVal.QuadPart = reader->first_start_position;
+             reader->initial_start_pending = TRUE;
++            reader->first_start_position = position.hVal.QuadPart;
++        }
+         /* Update cached stream selection if descriptor was accepted. */
+         if (SUCCEEDED(hr = IMFMediaSource_Start(reader->source, reader->descriptor, &GUID_NULL, &position)))
+         {
+@@ -2759,6 +2771,14 @@
+                 source_reader_set_seek_pending(reader, FALSE);
+                 source_reader_release_held_requests(reader, NULL);
+             }
++            else if (reader->source_state != SOURCE_STATE_STARTED && IsEqualGUID(&command->u.seek.format, &GUID_NULL)
++                    && command->u.seek.position.vt == VT_I8)
++            {
++                /* The seek's Start() was accepted on a source the reader has not seen start. A read before
++                 * MESourceStarted still starts the source, as before, but at the seek's position, not at 0. */
++                reader->first_seek_pending = TRUE;
++                reader->first_start_position = command->u.seek.position.hVal.QuadPart;
++            }
+             LeaveCriticalSection(&reader->cs);
+ 
+             break;

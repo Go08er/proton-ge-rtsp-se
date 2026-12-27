@@ -1,0 +1,40 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P13] mfmediaengine: do not start the presentation of a replaced source
+
+SetSource() leaves the previous presentation installed until the new one
+is, and it stays installed when there is no new one: after SetSource(NULL),
+and after a source that could not be opened. Play() called then started
+the session, which played the replaced source from its beginning: its
+frames were delivered to the application again. Since the session's events
+name their presentation, the Started event of that start is ignored as an
+event of a replaced source, so PLAYING was never delivered while the
+replaced source played.
+
+Play() no longer starts the session while the installed presentation is
+not the current source's. It still records the request and delivers PLAY
+and WAITING, and the next SetSource() starts its source without another
+Play(), as before.
+
+Rebased onto the series without 0046, no content change: the added and removed lines are
+the same; only the line numbers differ.
+
+---
+diff --git a/dlls/mfmediaengine/main.c b/dlls/mfmediaengine/main.c
+--- a/dlls/mfmediaengine/main.c
++++ b/dlls/mfmediaengine/main.c
+@@ -3298,7 +3298,14 @@ static HRESULT WINAPI media_engine_Play(
+             else if (engine->flags & FLAGS_ENGINE_PAUSE_PENDING)
+                 media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
+             else if (!(engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING)))
+-                media_engine_start_playback(engine);
++            {
++                /* After SetSource(NULL), or a source that could not be opened, the installed presentation is
++                 * still the replaced source's. Starting it would play that source, and the session's events
++                 * about it are ignored, so PLAYING would never follow. The request stands: the next source
++                 * starts by itself. */
++                if (engine->presentation.generation == engine->source_generation)
++                    media_engine_start_playback(engine);
++            }
+             else
+                 media_engine_set_flag(engine, FLAGS_ENGINE_PLAY_PENDING, TRUE);
+ 
