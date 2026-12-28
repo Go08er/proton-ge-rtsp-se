@@ -317,5 +317,5 @@ fi
 printf 'Verified local build: %s/%s.tar.gz\nNothing installed into Steam.\n' \
   "$build_dir" "$PIN_BUILD_NAME"
 
-# SE4-P20: GE-Proton11-19, the 75 Wine patches of patches/series-ge-proton11-19-se4-p20-release and the pinned FFmpeg patches.
-# Build name: proton-ge-11-19-rtsp-se4-p20 (from the pin).
+# SE4-P20: GE-Proton11-19, the 76 Wine patches of patches/series-ge-proton11-19-se4-p20-release and the pinned FFmpeg patches.
+# Build name: proton-ge-11-19-rtsp-se4-p20.1 (from the pin).

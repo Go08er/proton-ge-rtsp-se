@@ -31,7 +31,7 @@ contributions.
   options. A separate host Steam-wrapper script is not installed or managed
   by this project.
 - RTMP and RTMPS live streams, and HLS streams with several qualities played
-  as one quality, in the SE4-P20 checkpoint on `main` (not in SE3).
+  as one quality, in the SE4-P20.1 pre-release (not in SE3).
 - Bounded opt-in diagnostics for investigating failures without broad media
   tracing. Logs must still be treated as private.
 
@@ -61,22 +61,28 @@ distinguish release inputs from historical candidates. Exact versions,
 checksums, build options and test results belong in the release and source
 documentation, not this overview.
 
-## Development on main
+## Newest pre-release: SE4-P20.1
 
-`main` carries an untagged development checkpoint, SE4-P20 (GE-Proton11-19
-base), as source only: it is not tagged, has no binary and is not the final
-SE4. It replaces SE4-P13 (GE-Proton11-14 base) on `main`. The latest release
-is SE3. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for what it contains,
-its known issues and its testing status, and
-[docs/BUILDING.md](docs/BUILDING.md) for how to build it with
-`scripts/build-se4-p20.sh`. The finished package has been tested with test
-programs on one virtual machine without a graphics card, and in one short
-series of film starts on a laptop with real graphics cards; it has not been
-played in VRChat or any other game.
+SE4-P20.1 (GE-Proton11-19 base) is the newest pre-release, with its package,
+on the [release page](https://github.com/Go08er/proton-ge-rtsp-se/releases/tag/se4-p20.1).
+It is a step on the way to SE4, which will be the project's first full
+release; SE1, SE2 and SE3 are pre-releases too. SE4-P20.1 is SE4-P20 with one
+repair for HLS streams that are still being recorded: they now start where
+they were opened, as in GE-Proton11-19.
+
+Install it from its package as described in [docs/INSTALL.md](docs/INSTALL.md).
+What it contains, its known issues and its testing status are in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); [docs/BUILDING.md](docs/BUILDING.md)
+shows how to build it yourself. SE4-P20's finished package has been tested
+with test programs on one virtual machine without a graphics card, and in one
+short series of film starts on a laptop with real graphics cards; it has not
+been played in VRChat or any other game. The tests of the repair in
+SE4-P20.1, 177 runs, had no hang and no error.
 
 ## Start here
 
-- [Release notes](RELEASE.md): exact build, changes and qualification.
+- [SE4-P20.1](docs/DEVELOPMENT.md): what it contains, known issues and testing status.
+- [SE3 release notes](RELEASE.md): exact build, changes and qualification.
 - [Patch index (SE3)](patches/README.md): individual changes, explanations and code links.
 - [Downloads and release history](https://github.com/Go08er/proton-ge-rtsp-se/releases).
 - [Installation and NixOS](docs/INSTALL.md).

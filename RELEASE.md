@@ -1,5 +1,8 @@
 # SE3 — GE-Proton11-11 RTSP prerelease
 
+This page is SE3's. The newest pre-release is SE4-P20.1; what it contains and
+its known issues are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
 Experimental x86_64 Linux prerelease on the GE-Proton11-11 base, built and
 qualified on 2026-11-03.
 Intended for users experienced with Proton debugging; assistance is not guaranteed.
@@ -168,6 +171,22 @@ Known limits:
   been checked.
 - Legacy and niche paths (for example AMStream ASF, mfplay and live MJPEG
   startup) are not part of the qualification claims.
+- Live HLS recordings that keep every part from the start (playlist type
+  EVENT) can start wrongly once they have been running for a while. Measured
+  on SE3 in the player, with one quality, 2-second parts and a local server:
+  after 8 minutes with MPEG-TS parts, playback began at the start of the
+  recording instead of near the live end, and the time shown was about 26
+  hours too high; after 8 minutes with fMP4 parts, the first picture came
+  after about 5 s; after 60 minutes with fMP4 parts, no picture came and an
+  error followed after 30 s. Every part from the start has to arrive within
+  those 30 s, so over the internet a younger recording can fail too
+  (calculated, not measured). The cause is that SE3 goes back to the start of
+  the list at every start. Finished videos, ordinary live HLS streams that
+  keep only their newest parts, and RTSP don't have this fault (known from
+  the source). SE2 has the same code (not tested), so it is no way out here. Two
+  ways out: stock GE-Proton (GE-Proton11-19 was tested), which plays these
+  recordings near the live end at once, or SE4-P20.1, the newest pre-release,
+  which has the repair.
 - The unattended source-build wrapper needs a fresh-setup receipt that this
   repository's tooling does not produce on its own; see
   [building](docs/BUILDING.md).

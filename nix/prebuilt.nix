@@ -3,11 +3,11 @@ let
   release = import ./release.nix;
 in stdenvNoCC.mkDerivation {
   pname = "proton-ge-rtsp-slop-edition";
-  version = "se3";
+  version = "se4-p20.1";
   src = if localArchive != null then localArchive else fetchurl {
     inherit (release) url hash;
   };
-  sourceRoot = "proton-ge-11-11-rtsp-se3";
+  sourceRoot = "proton-ge-11-19-rtsp-se4-p20.1";
   outputs = [ "out" "steamcompattool" ];
   dontConfigure = true;
   dontBuild = true;
@@ -22,7 +22,7 @@ in stdenvNoCC.mkDerivation {
     runHook postInstall
   '';
   meta = {
-    description = "Experimental GE-Proton11-11 RTSP compatibility tool";
+    description = "Experimental GE-Proton11-19 RTSP compatibility tool";
     homepage = "https://github.com/Go08er/proton-ge-rtsp-se";
     platforms = [ "x86_64-linux" ];
     # Aggregate: component/file licenses remain authoritative.

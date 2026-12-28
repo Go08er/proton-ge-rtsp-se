@@ -230,14 +230,14 @@ case "$PIN_ID" in
     single_dxvk_stock=GE-Proton11-18
     ;;
   ge-proton11-19-se4-p20)
-    # SE4-P20 on GE-Proton11-19: the 68 patches of the GE-Proton11-18 series, then the seven of patches/ge-proton11-19-se4-p20/.
+    # SE4-P20 on GE-Proton11-19: the 68 patches of the GE-Proton11-18 series, then the eight of patches/ge-proton11-19-se4-p20/.
     # The pin file's sha256 binds every pin field, so this arm checks it, the series digest, the exact list of the finished Wine
     # files, the pinned FFmpeg patches and the rules below. The three lines with an anchor change with the pin, the series or
     # the list.
-    selected_pin_sha256=a5038c3e1a8092b78b9786f88c82299eac43b231c658797520614a45b51d9297 # P20-1119-FINALIZE:pin-sha256
+    selected_pin_sha256=2540780c3cc3af12deba73e836610f8f2580708eec0fea2012d25714f8848486 # P20-1119-FINALIZE:pin-sha256
     # Series digest of patches/series-ge-proton11-19-se4-p20-release (pinned_ge_series_digest).
-    selected_residual_digest=513566384912337ca40304b137af3bc53b3c42979469e288b0d83d20194d50c1 # P20-1119-FINALIZE:series-digest
-    selected_wine_files_sha256=9898619996330fab9905d2760a7a23a95c9bfc4f58f9c9593e5fee0bc8ecce5e # P20-1119-FINALIZE:wine-files
+    selected_residual_digest=dc46c4b903cad483500881cd84ae6e167e99e296fc9e1613a45cf4c7d93f20ba # P20-1119-FINALIZE:series-digest
+    selected_wine_files_sha256=a658ad53ee4c9433cc53b395fc4d43ae925fe01b4837ef9ec8001bb6d9c5691e # P20-1119-FINALIZE:wine-files
     [[ "$(pinned_ge_sha256 "$ROOT_DIR/config/wine-files-ge-proton11-19-se4-p20.tsv")" == "$selected_wine_files_sha256" ]] \
       || fail "$PIN_ID list of finished Wine files differs from its reviewed sha256"
     [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" ]] \

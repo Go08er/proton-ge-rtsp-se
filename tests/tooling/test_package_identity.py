@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / 'scripts/check-package-identity.py'
 SERIES = ROOT / 'patches/series-ge-proton11-19-se4-p20-release'
 PIN = ROOT / 'config/ge-proton11-19-se4-p20.env'
-NAME = 'proton-ge-11-19-rtsp-se4-p20'
+NAME = 'proton-ge-11-19-rtsp-se4-p20.1'
 SPEC = importlib.util.spec_from_file_location('check_package_identity', CHECK)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)

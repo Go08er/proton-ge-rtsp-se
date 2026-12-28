@@ -1,0 +1,52 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P20] winedmo: start a source without a length where it was opened
+
+Every start of a source that can be skipped began with a seek to 0. An HLS
+list that is still being recorded is opened near its live end, so FFmpeg
+went back to the first piece of the list. With MPEG-TS pieces, once that
+piece was more than a minute old, the times came out 26 hours too high.
+With fMP4 pieces every piece up to the live end was read first, and after
+30 seconds the start failed.
+
+Let the first start at position 0 of a source without a length read on from
+where it was opened, as GE-Proton11-19 does. Later starts, and sources with
+a length, still seek.
+
+---
+diff --git a/dlls/winedmo/media_source.c b/dlls/winedmo/media_source.c
+index e65552385a866c8ba2f759791a3a0a2a52bd36ab..f78a3a2a638364da65b78b4729ea3665a477263f 100644
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -409,6 +409,7 @@ struct media_source
+     UINT64 duration;
+     bool has_duration;
+     bool seekable;
++    bool started; /* a start has succeeded, the demuxer may be anywhere */
+     bool finite_input; /* WINEDMO_DEMUXER_FLAG_FINITE: reading on reaches end of file */
+     bool shared_clock; /* WINEDMO_DEMUXER_FLAG_SHARED_CLOCK, as it was at open */
+     struct wine_mf_presentation_origin origin;
+@@ -1281,8 +1282,15 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+     }
+     seek_message = !starting && position->vt != VT_EMPTY;
+ 
++    if (starting && !source->started && !source->has_duration
++            && (position->vt == VT_EMPTY || (position->vt == VT_I8 && !position->hVal.QuadPart)))
++    {
++        /* The demuxer still stands where it opened the source. For an unfinished HLS list
++         * that is near the live end, and a seek to 0 would read the whole list first. */
++        position->vt = VT_EMPTY;
++    }
+     /* seek to beginning on stop->play */
+-    if (source->seekable && source->state == SOURCE_STOPPED && position->vt == VT_EMPTY)
++    else if (source->seekable && source->state == SOURCE_STOPPED && position->vt == VT_EMPTY)
+     {
+         position->vt = VT_I8;
+         position->hVal.QuadPart = 0;
+@@ -1509,6 +1517,7 @@ static HRESULT media_source_start(struct media_source *source, IMFPresentationDe
+     source->live_enabled = source->buffering_network && !source->read_ahead && !source->has_duration;
+     source->live_quiet = GetTickCount64();
+     source->state = SOURCE_RUNNING;
++    source->started = true;
+ 
+     for (i = 0; i < source->stream_count; i++)
+         flush_token_queue(source->streams[i], source->streams[i]->active);

@@ -1,7 +1,8 @@
 # SE4-P20 on GE-Proton11-19 (GE ba902cca, Wine 7f082c6b, staging 6cc805ea, FFmpeg 9047fa1b).
 # The first 68 patches are those of series-ge-proton11-19-se4-p20, unchanged and in the same order. The directory name
 # of these is historical. The patches after them are in ge-proton11-19-se4-p20/, one for each module of Media
-# Foundation. The finished files are listed in config/wine-files-ge-proton11-19-se4-p20.tsv.
+# Foundation; 0140 is a later repair in winedmo. The finished files are listed in
+# config/wine-files-ge-proton11-19-se4-p20.tsv.
 # The build tooling must sha256-check and skip these eight GE patches (any other content under the same path stops):
 #   patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch
 #     fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d (0025 replaces it, as before)
@@ -98,3 +99,4 @@ ge-proton11-19-se4-p20/0136-mfplat-start-the-system-time-source-from-its-current
 ge-proton11-19-se4-p20/0137-mf-end-a-presentation-once-in-order-and-answer-every-command.patch
 ge-proton11-19-se4-p20/0138-mfmediaengine-show-the-last-frames-replay-from-the-start-and-end-once.patch
 ge-proton11-19-se4-p20/0139-mp3dmod-give-each-input-s-time-to-the-frame-that-starts-in-it.patch
+ge-proton11-19-se4-p20/0140-winedmo-start-a-source-without-a-length-where-it-was-opened.patch

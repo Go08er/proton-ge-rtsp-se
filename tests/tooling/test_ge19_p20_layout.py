@@ -12,7 +12,7 @@ The pin is compared with the SE4-PIN pin (GE-Proton11-16), the newest earlier on
             RTSP_GE19_PREPARED_SOURCE and RTSP_GE19_PREPARED_STATE set to a prepared tree and its state, the crypto-module
             provenance check runs on it (skipped otherwise).
   Series    series-ge-proton11-19-se4-p20 has the 68 entries of the GE-Proton11-18 series. The release series has them too,
-            then the seven patches of its own folder and nothing else.
+            then the eight patches of its own folder and nothing else.
   Anchors   verify-preparation.sh's P20-1119-FINALIZE lines equal the pin's sha256, the release series' digest and the sha256 of
             the list of finished Wine files.
 """
@@ -51,7 +51,7 @@ ADDED = {'PIN_FFMPEG_CRYPTO_MODULE': 'PIN_FFMPEG_SECURITY_TLS_VERSION_BLOB',
          'PIN_FFMPEG_HLS_RTMP_PATCH_SHA256': 'PIN_FFMPEG_EXPORTS_BLOBS',
          'PIN_FFMPEG_HLS_RTMP_BLOBS': 'PIN_FFMPEG_HLS_RTMP_PATCH_SHA256'}
 RELEASE_PATCHES = ('0133-winedmo-', '0134-mfsrcsnk-', '0135-mfreadwrite-', '0136-mfplat-', '0137-mf-', '0138-mfmediaengine-',
-                   '0139-mp3dmod-')
+                   '0139-mp3dmod-', '0140-winedmo-')
 BASE = {'PIN_SOURCE_REF': 'refs/tags/GE-Proton11-19', 'PIN_SOURCE_COMMIT': 'ba902ccae8f8a56cce149154490078c8f0b780be',
         'PIN_SOURCE_TREE': '419ad7805473d6dcf8ff5ebb731697cf794e939b', 'PIN_SOURCE_VERSION': 'GE-Proton11-19',
         'PIN_PATCH_DRIVER_BLOB': 'c349544fa8e56aaf5397fa6b3f993b3f59f1c53a',
@@ -64,7 +64,7 @@ BASE = {'PIN_SOURCE_REF': 'refs/tags/GE-Proton11-19', 'PIN_SOURCE_COMMIT': 'ba90
         'PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256': 'ab3c54fed711273b227423a6ba9d712a7b56031838dbb5f4c8760b5ef1ec3e92',
         'PIN_GE_MEDIA_CLEANUP_MANIFEST': 'config/ge-media-cleanup-ba902cca.tsv',
         'PIN_BUILD_CONTRIB_MANIFEST': 'config/ge-build-contrib-ba902cca-full-ge.tsv',
-        'PIN_BUILD_NAME': 'proton-ge-11-19-rtsp-se4-p20', 'PIN_PACKAGE_RELEASE': '0'}
+        'PIN_BUILD_NAME': 'proton-ge-11-19-rtsp-se4-p20.1', 'PIN_PACKAGE_RELEASE': '0'}
 V = 'patches/ge-video-rework/'
 SKIPS = [('patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch',
           'fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d'),
@@ -133,7 +133,7 @@ class Pin(unittest.TestCase):
                      str(PIN))
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), [
-            ID + ' proton-ge-11-19-rtsp-se4-p20 0 upstream absent phonemize-package', 'pinned-final', 'none', 'single',
+            ID + ' proton-ge-11-19-rtsp-se4-p20.1 0 upstream absent phonemize-package', 'pinned-final', 'none', 'single',
             'crypto-module absent rtmp,rtmps', '[]', BASE['PIN_FFMPEG_AAC_PARSER_MAKEFILE_BLOB'], STOCK_PROTON])
 
     def test_base_keys_and_manifests(self):
@@ -318,7 +318,7 @@ class ReleaseSeries(unittest.TestCase):
         names = entries(RELEASE)
         self.assertEqual(names[:68], entries(S19))
         own = names[68:]
-        self.assertEqual(len(own), 7)
+        self.assertEqual(len(own), 8)
         for name, start in zip(own, RELEASE_PATCHES):
             self.assertTrue(name.startswith(ID + '/' + start), name)
         self.assertEqual(sorted(p.name for p in (ROOT / 'patches' / ID).iterdir()), sorted(n.split('/', 1)[1] for n in own))

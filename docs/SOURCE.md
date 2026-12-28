@@ -1,17 +1,16 @@
 # Source and licensing
 
 This project is an additive patchset over GE-Proton, not an independent media
-backend. SE3, the latest release, is built on GE-Proton11-11; SE4-P20, the
-untagged development checkpoint on `main`, on GE-Proton11-19. Upstream authors
+backend. SE4-P20.1, the newest pre-release (tag `se4-p20.1`), is built on
+GE-Proton11-19; SE3, the pre-release before it, on GE-Proton11-11. Upstream authors
 retain their copyrights and licenses. The root BSD-3-Clause license covers
 this repository's independently authored tooling where applicable; it does not
 relicense Wine, FFmpeg or third-party code. Patches modifying upstream files
 follow the licenses of those files.
 
-## SE4-P20: exact build inputs
+## SE4-P20.1: exact build inputs
 
-SE4-P20 is source only: there is no binary, no tag and no release for it, so
-there are no distribution materials either. Its inputs are:
+SE4-P20.1 is SE4-P20 with one more Wine patch, 0140. Its inputs are:
 
 - GE commit: `ba902ccae8f8a56cce149154490078c8f0b780be` (tag `GE-Proton11-19`).
 - GE root tree: `419ad7805473d6dcf8ff5ebb731697cf794e939b`.
@@ -26,10 +25,10 @@ there are no distribution materials either. Its inputs are:
   RTMPS protocols; the project's crypto build patch is not applied.
 - DXVK: GE-Proton11-19's own, commit `167f9de161a4f1b71a5e53f6202ac3d241952ae1`,
   checked against the stock release's files. There is no second DXVK.
-- Wine patch series: `patches/series-ge-proton11-19-se4-p20-release`, 75
-  entries.
+- Wine patch series: `patches/series-ge-proton11-19-se4-p20-release`, 76
+  entries (SE4-P20: 75).
 - Ordered Wine series/content SHA-256 (`pinned_ge_series_digest`):
-  `513566384912337ca40304b137af3bc53b3c42979469e288b0d83d20194d50c1`. It is
+  `dc46c4b903cad483500881cd84ae6e167e99e296fc9e1613a45cf4c7d93f20ba`. It is
   bound in `scripts/verify-preparation.sh`, not in the pin.
 - List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p20.tsv`.
 - Pin: `config/ge-proton11-19-se4-p20.env`; this selects the upstream launcher
@@ -37,8 +36,8 @@ there are no distribution materials either. Its inputs are:
 - Complete GE root gitlinks: `release-manifests/GE-Proton11-19.manifest.tsv`
   (45 registered submodules).
 - Contrib inputs: `config/ge-build-contrib-ba902cca-full-ge.tsv` (15 entries).
-  No build-inputs archive exists for SE4-P20; every input is fetched from its
-  original URL and checked against this manifest.
+  The build fetches every input from its original URL and checks it against
+  this manifest; the release also carries them as one archive (file 3 below).
 - GE media cleanup: `config/ge-media-cleanup-ba902cca.tsv`.
 
 The exact SDK image (`registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64`,
@@ -47,16 +46,59 @@ build uses Make 4 × Ninja 2 and an offline container; source and input
 acquisition is a separate step. The NVIDIA-library and Vulkan-layer payload
 groups are built (neither is disabled in the pin). The package records
 `PIN_PACKAGE_RELEASE=0`, which marks a local test build; it has no effect on
-what is compiled.
+what is compiled. Because of it, the package's `RTSP-GE-BUILD.txt` calls it
+"0 (local game-test artifact)", as SE3's does.
 
 Wine changes concern Media Foundation (media engine, media session, source
 reader, sources and sinks, the work queues), WineDMO, the MP3 decoder, the
 sound and picture decoders `msauddecmft`, `msmpeg2vdec` and `wmvdecod`, the
 Windows Media reader (`qasf`, `wmvcore`) and the sound device module
-(`mmdevapi`). Like SE4-P13, and unlike SE3, SE4-P20 has no WineWayland patch.
-FFmpeg remains the demux/decode backend. The SE4-P20 launcher matches upstream
-GE-Proton11-19 byte-for-byte (the pin binds the stock `proton` script by its
-sha256); `PROTON_XR_MODE` is not read.
+(`mmdevapi`). Like SE4-P13, and unlike SE3, SE4-P20.1 has no WineWayland
+patch. FFmpeg remains the demux/decode backend. The SE4-P20.1 launcher matches
+upstream GE-Proton11-19 byte-for-byte (the pin binds the stock `proton` script
+by its sha256); `PROTON_XR_MODE` is not read.
+
+## SE4-P20.1: distribution materials
+
+The pre-release `se4-p20.1` has ten files. The SHA-256 of files 1 to 9 is in
+file 10.
+
+| # | File | What it is | Bytes |
+|---|---|---|---|
+| 1 | `proton-ge-11-19-rtsp-se4-p20.1.tar.gz` | The package (SHA-256 `1a11ec452ae5e18e51cd0e6f33f7a4033787cd307f5b849627712959a2cea46d`) | 599,478,865 |
+| 2 | `proton-ge-11-19-rtsp-se4-p20.1-source-x86_64.tar.zst` | The prepared source of GE-Proton and its submodules, with this project's patches applied and the build files | 1,440,035,701 |
+| 3 | `proton-ge-11-19-rtsp-se4-p20.1-build-inputs.tar.zst` | The 15 contrib inputs the build downloads, among them the sources of Wine-Mono, espeak-ng, Sonic, xrandr and unzip | 466,106,305 |
+| 4 | `wine-gecko-2.47.4-src.tar.xz` | Source of the bundled Wine-Gecko 2.47.4 | 197,407,844 |
+| 5 | `onnxruntime-1.14.1-source.tar.gz` | Source of the bundled ONNX Runtime 1.14.1 | 199,524,576 |
+| 6 | `xalia-0.5.1-source.tar.gz` | Source of the bundled Xalia 0.5.1, without its SDL binding | 192,472 |
+| 7 | `zenity-rs-0.3.1-source.tar.gz` | Source of the bundled zenity-rs 0.3.1, without the Rust libraries it uses | 156,567 |
+| 8 | `SUBMODULES.tsv` | Path and commit of every submodule; file 2 has no Git data | 6,566 |
+| 9 | `UPSTREAM-SOURCES.tsv` | Origin, version, size and SHA-256 of files 4 to 7 | 1,418 |
+| 10 | `SHA256SUMS` | SHA-256 of files 1 to 9 | 891 |
+
+New versions since SE3: Xalia 0.5.1 (SE3: 0.5.0) and zenity-rs 0.3.1 (SE3:
+0.3.0), so SE3's two archives of them don't fit. Wine-Gecko and ONNX Runtime
+are the same as in SE3. There are 15 contrib inputs instead of 16: piper's
+archive is gone, piper-phonemize is a submodule instead.
+
+Prebuilt parts that GE doesn't build, and where their source is:
+
+- Wine-Gecko 2.47.4 (MPL-2.0): file 4.
+- Wine-Mono 11.3.0 (MIT and others); GE rebuilds a few of its files with its
+  own patches: files 2 and 3.
+- ONNX Runtime 1.14.1 (MIT): file 5.
+- Xalia 0.5.1 and zenity-rs 0.3.1 (MIT): files 6 and 7.
+- ICU 68.2, as Unicode's own Windows builds (ICU license): its source is not
+  included; it is at
+  [the ICU 68.2 release](https://github.com/unicode-org/icu/releases/tag/release-68-2),
+  also named in file 9.
+- The soundfont GeneralUser GS 2.0.3: data, with its own license, whose text
+  is in the package.
+- The Arabic text model `libtashkeel_model.ort`, from piper-phonemize.
+
+The package holds the license files `LICENSE`, `LICENSE.OFL`, `PATENTS.AV1`
+and the soundfont's. The full texts of the other licenses are in their
+source trees in file 2.
 
 ## SE3: exact build inputs
 

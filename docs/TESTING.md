@@ -6,10 +6,87 @@ video and continuous audio; a loaded poster frame is not a playback pass.
 For seeking, check forward/backward movement and sustained playback afterward.
 For a live stream without a clock, say that rather than inventing timing data.
 
+## Testing of SE4-P20.1
+
+SE4-P20.1 is SE4-P20 with one repair for HLS streams that are still being
+recorded (see "For people who have SE4-P20" in
+[DEVELOPMENT.md](DEVELOPMENT.md)). Everything under "Testing of SE4-P20" below
+was measured on SE4-P20, not on SE4-P20.1.
+
+The repair was tested in four sets, 448 runs in all: 177 on SE4-P20.1, 177 on
+SE4-P20 and 94 on GE-Proton11-19. These runs used SE4-P20's package with the
+repaired `winedmo.dll` put in. The finished SE4-P20.1 package was then
+checked against them:
+
+- It was built from scratch in one go. Of its 6,207 files, 6,183 are the same
+  byte for byte as in SE4-P20's package.
+- Its two `winedmo.dll` (32 and 64 bit) are exactly the files the 177 runs
+  used. The name and version files differ, as they must.
+- All other differences are only things made new in every build: dates,
+  random IDs and one random file name, the build computer's name and processor in the empty Windows
+  prefix, link times and checksums in four Wine Mono files, and dates in nine
+  fonts.
+- So the results of SE4-P20 and of the 177 runs apply to the finished package.
+  The Nix package made from it is the same as the unpacked archive, file by
+  file.
+
+| Set | What it plays | Runs on SE4-P20.1 |
+|---|---|---|
+| Lists | HLS recordings that are still running, finished films and an ordinary live stream | 50 |
+| Apart | Live HLS whose sound list has pieces of another length than the picture's | 12 |
+| Files | Single files over HTTP and from disk | 39 |
+| Calls | Pause, a skip, Load, Stop and Play, Close, Loop, a second session and the reader | 76 |
+
+- No run on SE4-P20.1 hung or ended with an error. In the first three sets no
+  track was missing either.
+- In the calls set, 36 of 38 cases passed. The two others are Stop, then Play,
+  in a recording that is still running; SE4-P20 fails them the same way (see
+  "Known issues" in [DEVELOPMENT.md](DEVELOPMENT.md)).
+- Two of the 36 passed cases compare nothing: in Stop, then Play, through the
+  media session, in an 8-minute recording (MPEG-TS and fMP4), no build showed a
+  picture after the second start, GE-Proton11-19 included.
+- What the repair changes for viewers, and the one case that is worse than on
+  SE4-P20, are in "For people who have SE4-P20" and "Known issues" there.
+
+Twitch: SE4 builds since SE4-P1 no longer use the code that made SE3 stall
+again and again on Twitch live streams. This was tested live on SE4-P1 to
+SE4-P3 in November 2026. In one of those tests, SE4-P3's picture froze during
+a real advertisement; SE4-P4 plays a recording of that advertisement. SE4-P20
+had no live Twitch test. SE4-P20.1, live on Twitch: one run of 14 min 59 s on one public channel at
+720p, with the finished package and a test program (not VRChat) on a virtual
+machine without a graphics card. The first picture came 0.9 s after the address
+was opened. There was no error, no hang and no pause in picture or sound of
+0.5 s or more; the longest time between two pictures was 0.08 s. One
+advertisement of about two minutes played, and the programme went on after it
+without a gap. When the programme came back, the time the player shows jumped
+once, from 833 s to 48,105 s (about 13 hours), for picture and sound together;
+playing wasn't affected.
+
+The jump was then compared with a recording of a real advertisement from
+12 November 2026 (about two minutes, with the programme before and after it),
+replayed from a local server to each build twice for 200 s, on a laptop with a
+test program without a window. Both runs of each build gave the same result.
+Only the picture was measured.
+
+- SE4-P20.1 and SE4-P20 played the advertisement; the longest time between two
+  pictures was 0.09 s. When the programme came back, the time shown jumped
+  forward by 22,377 s (6 h 13 min), and the picture went on.
+- SE3's picture stood still for the whole advertisement, and its time went
+  back to 0. After it, the picture went on and the time was right.
+- GE-Proton11-19's picture stood still from the start of the advertisement and
+  hadn't come back when the run ended, 46 s after the programme had. Its time
+  went back to 0 and was right again after the advertisement.
+
+The cause: the advertisement's clock starts at 0. Our builds shift it so that
+the time goes on, and don't take the shift back when the programme returns,
+so the jump is about as long as the channel had been live. This is in our
+builds since SE4-P3. A repair is planned.
+
 ## Testing of SE4-P20
 
-SE4-P20 is a development checkpoint, not a release. Everything below was
-measured on **one virtual machine that draws without a graphics card**, with
+SE4-P20 was a development checkpoint without a published package. Everything
+below was measured on **one virtual machine that draws without a graphics
+card**, with
 test programs that drive Wine's media player the way VRChat's video players
 do, except one short series on real graphics cards (see "The finished package
 with a graphics card"). No game was run, and nothing was compared with
@@ -198,7 +275,7 @@ audio, endpoint synchronization, DXGI, remote-service or headset results.
 Use normal logging off unless investigating a problem. The existing bounded
 channel may be enabled with `WINEDEBUG="-all,+rtspdrain"`; do not add
 `trace+process`, `trace+mfplat` or `trace+dmo`. This channel belongs to SE3: none of
-the patches in SE4-P20's series contains it. For SE4-P20, see "Diagnostics"
+the patches in SE4-P20.1's series contains it. For SE4-P20.1, see "Diagnostics"
 in [DEVELOPMENT.md](DEVELOPMENT.md). Diagnostics are not a playback
 oracle and have per-source budgets. Never share a raw Proton log without
 review: other output can expose private data even when a diagnostic is bounded.
