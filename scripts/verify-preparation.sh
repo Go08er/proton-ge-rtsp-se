@@ -291,6 +291,77 @@ case "$PIN_ID" in
     pinned_ge_require_stock_dxvk_reference || fail "SE4-P20's GE-Proton11-19 pin lacks the stock GE-Proton11-19 DXVK reference"
     single_dxvk_stock=GE-Proton11-19
     ;;
+  ge-proton11-19-se4-p21)
+    # SE4-P21: SE4-P20.1 (the arm above, which stays) with the one Wine patch of patches/ge-proton11-19-se4-p21/ and two more
+    # FFmpeg patches.
+    # The pin file's sha256 binds every pin field, so this arm checks it, the series digest, the exact list of the finished Wine
+    # files, the pinned FFmpeg patches and the rules below. The three lines with an anchor change with the pin, the series or
+    # the list.
+    selected_pin_sha256=b9953fe48d641eab97fd23eec88cb01ee1ed3b56a0cd0f73734610b997024b4f # P21-1119-FINALIZE:pin-sha256
+    # Series digest of patches/series-ge-proton11-19-se4-p21-release (pinned_ge_series_digest).
+    selected_residual_digest=b45156b4066be22609e7aa40f675fa0c4ee42c5891cb1156ab549565867d3026 # P21-1119-FINALIZE:series-digest
+    selected_wine_files_sha256=9877dd40d322081ce46d24ef9570ff879be27d80d6248d319a89051dd401b832 # P21-1119-FINALIZE:wine-files
+    [[ "$(pinned_ge_sha256 "$ROOT_DIR/config/wine-files-ge-proton11-19-se4-p21.tsv")" == "$selected_wine_files_sha256" ]] \
+      || fail "$PIN_ID list of finished Wine files differs from its reviewed sha256"
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_CONFIG_PATH")" == "$selected_pin_sha256" ]] \
+      || fail "$PIN_ID pin file differs from its reviewed sha256"
+    pinned_ge_rtsps_transport_patch >/dev/null
+    pinned_ge_http_seek_patch >/dev/null
+    pinned_ge_mpegvideo_build_patch >/dev/null
+    pinned_ge_http_filesize_patch >/dev/null
+    pinned_ge_http_chunkend_patch >/dev/null
+    pinned_ge_hls_early_seek_patch >/dev/null
+    pinned_ge_hls_init_config_patch >/dev/null
+    # The FFmpeg thread wake-fd companion, applied after the HLS init-config companion. WineDMO patch 0064 links
+    # avformat_set_thread_wake_fd, so 0064 and this companion must enter the same full build.
+    pinned_ge_wake_fd_patch >/dev/null
+    [[ "$(pinned_ge_wake_fd_blob_entries | wc -l)" -ge 2 \
+        && -n "$(pinned_ge_wake_fd_blob libavformat/rtsp.c)" && -n "$(pinned_ge_wake_fd_blob libavformat/hls.c)" ]] \
+      || fail "SE4-P21 requires the FFmpeg wake-fd companion's postimage blobs"
+    # The read-only FFmpeg exports companion, applied after the wake-fd one. WineDMO 0112c reads its two options, so a series with
+    # 0112c requires it and both enter the same full build.
+    if grep -Eq '(^|/)0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end\.patch$' "$PATCH_SERIES"; then
+      [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]] || fail "SE4-P21 with 0112c requires the FFmpeg exports companion"
+    fi
+    if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
+      pinned_ge_ffmpeg_exports_patch >/dev/null
+      [[ -n "$(pinned_ge_ffmpeg_exports_blob libavformat/http.c)" && -n "$(pinned_ge_ffmpeg_exports_blob libavformat/hls.c)" ]] \
+        || fail "SE4-P21's FFmpeg exports companion must bind libavformat/http.c and libavformat/hls.c"
+    fi
+    # WineDMO 0113 sets the companion's close_delimited_eof (F2(a)), so a series with 0113 requires a pinned companion that adds it
+    # (0113 alone would silently keep the replay loop).
+    if grep -Eq '(^|/)0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close\.patch$' "$PATCH_SERIES"; then
+      [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]] && pinned_ge_ffmpeg_exports_option_names | grep -qx close_delimited_eof \
+        || fail "SE4-P21 with 0113 requires an FFmpeg exports companion that adds close_delimited_eof"
+    fi
+    # The FFmpeg patch for HLS and RTMP, applied after the exports one. Patch 0133 sets the two options it adds.
+    pinned_ge_ffmpeg_hls_rtmp_patch >/dev/null
+    [[ "$(pinned_ge_ffmpeg_hls_rtmp_blob_entries | wc -l)" == 3 && -n "$(pinned_ge_ffmpeg_hls_rtmp_blob libavformat/hls.c)" \
+        && -n "$(pinned_ge_ffmpeg_hls_rtmp_blob libavformat/rtmpproto.c)" \
+        && -n "$(pinned_ge_ffmpeg_hls_rtmp_blob libavformat/tls_gnutls.c)" ]] \
+      || fail "SE4-P21 requires the FFmpeg HLS and RTMP patch and its three files"
+    # The two late FFmpeg patches, applied last, so their files are the final ones.
+    pinned_ge_ffmpeg_late_patch RTMP_REPLY >/dev/null
+    pinned_ge_ffmpeg_late_patch HOST_LOOKUP >/dev/null
+    [[ "$(pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_RTMP_REPLY_BLOBS | cut -f1 | paste -sd ' ')" \
+          == 'doc/protocols.texi libavformat/rtmpproto.c' \
+        && "$(pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_HOST_LOOKUP_BLOBS | cut -f1 | paste -sd ' ')" \
+          == 'libavformat/avio.c libavformat/http.c libavformat/tcp.c libavformat/tests/noproxy.c libavformat/tls_mbedtls.c libavformat/url.h' ]] \
+      || fail "SE4-P21 requires the FFmpeg patches for a failed RTMP reply and an unknown host with exactly their files"
+    pinned_ge_aac_parser_build_patch >/dev/null
+    # GE-Proton11-19's Makefile.in enables FFmpeg's crypto, rtmp and rtmps protocols itself: no crypto build module, and the
+    # rtmp and rtmps protocols are pinned (the loader, prepare, build and artifact checks read both keys).
+    pinned_ge_ffmpeg_crypto_module_absent && [[ "${PIN_FFMPEG_GE_EXTRA_PROTOCOLS:-}" == rtmp,rtmps ]] \
+      || fail "SE4-P21 applies no FFmpeg crypto build module and pins GE's rtmp and rtmps protocols"
+    # Single DXVK (SE4-P16 commit C): GE-Proton11-19's unmodified launcher, no repealed PIN_DXVK_LEGACY_* key in the pin file,
+    # and the whole stock reference of the artifact's single-DXVK checks.
+    [[ "$PIN_PROTON_LAUNCHER_POLICY" == upstream ]] \
+      || fail "SE4-P21 ships GE-Proton11-19's single DXVK and its launcher (policy upstream)"
+    ! grep -q '^[[:space:]]*PIN_DXVK_LEGACY_' "$PINNED_GE_CONFIG_PATH" \
+      || fail "SE4-P21's pin carries a PIN_DXVK_LEGACY_* key of the repealed dual-DXVK mode"
+    pinned_ge_require_stock_dxvk_reference || fail "SE4-P21's pin lacks the stock GE-Proton11-19 DXVK reference"
+    single_dxvk_stock=GE-Proton11-19
+    ;;
   *)
     fail "verify-preparation does not recognize selected pin $PIN_ID"
     ;;
@@ -450,7 +521,7 @@ python3 "$ROOT_DIR/tests/network-terminal-error/test_seek_policy.py" >/dev/null
 python3 "$ROOT_DIR/tests/tooling/test_wine_added_files.py" >/dev/null
 python3 "$ROOT_DIR/tests/tooling/test_wine_file_list.py" >/dev/null
 python3 "$ROOT_DIR/tests/tooling/test_package_identity.py" >/dev/null
-python3 "$ROOT_DIR/tests/tooling/test_se4_p20_build_steps.py" >/dev/null
+python3 "$ROOT_DIR/tests/tooling/test_se4_p20_build_steps.py" >/dev/null   # of SE4-P21's script too
 python3 "$ROOT_DIR/tests/tooling/test_wine_receipt.py" >/dev/null
 python3 "$ROOT_DIR/tests/tooling/test_wine_fresh_setup.py" >/dev/null
 python3 "$ROOT_DIR/tests/wine-header-compile/test_fresh_setup.py" >/dev/null

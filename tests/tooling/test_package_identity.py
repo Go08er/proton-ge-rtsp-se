@@ -16,9 +16,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / 'scripts/check-package-identity.py'
-SERIES = ROOT / 'patches/series-ge-proton11-19-se4-p20-release'
-PIN = ROOT / 'config/ge-proton11-19-se4-p20.env'
-NAME = 'proton-ge-11-19-rtsp-se4-p20.1'
+SERIES = ROOT / 'patches/series-ge-proton11-19-se4-p21-release'
+PIN = ROOT / 'config/ge-proton11-19-se4-p21.env'
+NAME = 'proton-ge-11-19-rtsp-se4-p21'
 SPEC = importlib.util.spec_from_file_location('check_package_identity', CHECK)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
@@ -35,7 +35,7 @@ class MadeUpPackage(unittest.TestCase):
         self.root = Path(folder.name)
         self.pin = self.write('config/x.env', PIN.read_text())
         self.write('patches/p/1.patch', 'patch\n')
-        self.series = self.write('patches/series-ge-proton11-19-se4-p20-release', '# comment\np/1.patch\n')
+        self.series = self.write('patches/series-ge-proton11-19-se4-p21-release', '# comment\np/1.patch\n')
         self.package = self.root / 'package'
         self.state = self.root / 'state'
         self.fields = {'patch_series_digest': MODULE.series_digest(self.series), 'root_repo_state_sha256': digest('root'),
@@ -100,19 +100,19 @@ class MadeUpPackage(unittest.TestCase):
             f'file\t{digest((self.package / "version").read_text())}\tversion'])
 
     def test_wrong_version(self):
-        for name in ('proton-ge-11-18-rtsp-se4-p20', 'proton-ge-11-19-rtsp-se4-p19', NAME + '-test'):
+        for name in ('proton-ge-11-18-rtsp-se4-p21', 'proton-ge-11-19-rtsp-se4-p20.1', NAME + '-test'):
             with self.subTest(name=name):
                 self.write('package/version', f'1790000000 {name}\n')
                 self.record()
                 self.refused('version says')
 
     def test_other_tool_name(self):
-        self.write('package/compatibilitytool.vdf', '"display_name" "proton-ge-11-18-rtsp-se4-p20"\n')
+        self.write('package/compatibilitytool.vdf', '"display_name" "proton-ge-11-19-rtsp-se4-p20.1"\n')
         self.record()
         self.refused('compatibilitytool.vdf')
 
     def test_pin_whose_build_name_is_for_another_version(self):
-        for old, new in ((f'PIN_BUILD_NAME={NAME}', 'PIN_BUILD_NAME=proton-ge-11-1-rtsp-se4-p20'),
+        for old, new in ((f'PIN_BUILD_NAME={NAME}', 'PIN_BUILD_NAME=proton-ge-11-1-rtsp-se4-p21'),
                          (f'PIN_BUILD_NAME={NAME}', 'PIN_BUILD_NAME=proton-ge-11-19-rtsp-se4-p2')):
             with self.subTest(new=new):
                 name = new.split('=')[1]

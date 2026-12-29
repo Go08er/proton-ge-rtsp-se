@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Offline checks of the FFmpeg HLS and RTMP companion (PIN_FFMPEG_HLS_RTMP_PATCH_SHA256, PIN_FFMPEG_HLS_RTMP_BLOBS).
 
-The loader takes the two keys only together, well formed and with the exports companion. The companion is applied last, so its
-blobs are the final ones, also for hls.c, which the exports companion touches too. Without the keys nothing changes. The
+The loader takes the two keys only together, well formed and with the exports companion. In SE4-P20.1 the companion is applied last,
+so its blobs are the final ones, also for hls.c, which the exports companion touches too. test_ffmpeg_late_companions.py has
+the two companions that SE4-P21 applies after it. Without the keys nothing changes. The
 packaged libavformat of both architectures must carry the options that the companion adds.
 """
 import hashlib

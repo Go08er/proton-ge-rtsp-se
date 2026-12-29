@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""build-se4-p20.sh from the prepare step to the build, and the identity.json of the receipt. Offline: the steps are stand-ins that
+"""build-se4-p20.sh and build-se4-p21.sh from the prepare step to the build, and the identity.json of the receipt. Offline: the steps are stand-ins that
 log their call.
 
   Calls     one call prepares, makes the receipt and builds. If the receipt fails, nothing is built and the same call goes on from
@@ -22,8 +22,7 @@ GATE = ROOT / 'tests/wine-header-compile'
 sys.path.insert(0, str(GATE))
 import fresh_setup  # noqa: E402
 
-SERIES = 'series-ge-proton11-19-se4-p20-release'
-PIN = 'config/ge-proton11-19-se4-p20.env'
+PIN = 'config/ge-proton11-19-se4-p20.env'   # the image is the same in both pins
 # The prepare step refuses a source in which the build inputs are missing, so they are fetched before it.
 PREPARE = ['bootstrap-pinned-ge', 'materialize-pinned-ge-submodules', 'prefetch-pinned-ge-contrib', 'prepare-pinned-ge-source']
 ALL = PREPARE + ['verify-preparation', 'make-wine-receipt', 'build-pinned-ge']
@@ -34,6 +33,11 @@ IMAGE = next(l.split('=', 1)[1] for l in (ROOT / PIN).read_text().splitlines() i
 
 
 class Calls(unittest.TestCase):
+    BUILD = 'build-se4-p20.sh'
+    SERIES = 'series-ge-proton11-19-se4-p20-release'
+    PIN_ID = 'ge-proton11-19-se4-p20'
+    KIT = 'SE4_P20_PROJECT_KIT'
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='se4-p20-build-steps-')
         self.addCleanup(self.tmp.cleanup)
@@ -42,7 +46,7 @@ class Calls(unittest.TestCase):
         shutil.copytree(ROOT / 'config', self.kit / 'config')
         shutil.copytree(GATE, self.kit / 'tests/wine-header-compile', ignore=shutil.ignore_patterns('__pycache__'))
         (self.kit / 'scripts').mkdir()
-        for name in ('build-se4-p20.sh', 'pinned-ge-common.sh'):
+        for name in (self.BUILD, 'pinned-ge-common.sh'):
             shutil.copy2(ROOT / 'scripts' / name, self.kit / 'scripts')
         for name in ALL:
             text = STEP
@@ -61,9 +65,9 @@ class Calls(unittest.TestCase):
                 self.executable(self.dir / 'bin' / tool, '#!/usr/bin/env bash\n')
         self.autoconf('2.72')
         self.ffmpeg('libx264 aac testsrc2 sine')
-        series = ROOT / 'patches' / SERIES
+        series = ROOT / 'patches' / self.SERIES
         names = [l for l in series.read_text().splitlines() if l.strip() and not l.startswith('#')]
-        for name in [SERIES] + names:
+        for name in [self.SERIES] + names:
             (self.kit / 'patches' / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / 'patches' / name, self.kit / 'patches' / name)
         self.last = self.kit / 'patches' / names[-1]
@@ -84,9 +88,9 @@ class Calls(unittest.TestCase):
 
     def call(self, *args, **env):
         self.log.write_text('')
-        environment = {k: v for k, v in os.environ.items() if k != 'SE4_P20_PROJECT_KIT'}
+        environment = {k: v for k, v in os.environ.items() if k != self.KIT}
         environment.update({'STEP_LOG': str(self.log), 'PATH': str(self.dir / 'bin') + ':' + os.environ['PATH'], **env})
-        proc = subprocess.run([shutil.which('bash'), str(self.kit / 'scripts/build-se4-p20.sh'), '--work-dir', str(self.work), '--seed',
+        proc = subprocess.run([shutil.which('bash'), str(self.kit / 'scripts' / self.BUILD), '--work-dir', str(self.work), '--seed',
                                str(self.dir), *args], env=environment, text=True, capture_output=True, timeout=120)
         self.steps = [line.split()[0] for line in self.log.read_text().splitlines()]
         return proc
@@ -96,7 +100,7 @@ class Calls(unittest.TestCase):
 
     def printed_call(self, text):
         """The arguments of the build command that the script printed for the next call, after --work-dir DIRECTORY."""
-        lines = [line for line in text.splitlines() if line.startswith(' ') and 'build-se4-p20.sh ' in line]
+        lines = [line for line in text.splitlines() if line.startswith(' ') and self.BUILD + ' ' in line]
         self.assertEqual(len(lines), 1, text)
         words = shlex.split(lines[0])
         at = words.index('--work-dir')
@@ -111,6 +115,10 @@ class Calls(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.steps, ALL)
         lines = self.log.read_text().splitlines()
+        for line in lines[:2] + lines[3:4] + lines[5:]:
+            self.assertIn(' --config %s/project/config/%s.env ' % (self.work, self.PIN_ID), line)
+        for line in lines[4:]:
+            self.assertIn('/project/patches/%s ' % self.SERIES, line + ' ')
         for line in lines[:4] + lines[5:]:
             self.assertIn(' --source %s/source ' % self.work, line)
         self.assertIn(' --state-dir {0}/state --receipt-dir {0}/receipt --cache-home {0}/sdk-cache --jobs 8'.format(self.work), lines[5])
@@ -269,10 +277,17 @@ class Calls(unittest.TestCase):
             self.assertIn('The scripts changed since', proc.stderr)
             self.assertIn(Path(name).name, proc.stderr)
             path.write_text(before)
-        self.assertIn(' %s/project/scripts/build-se4-p20.sh ' % self.work, proc.stderr)
+        self.assertIn(' %s/project/scripts/%s ' % (self.work, self.BUILD), proc.stderr)
         path.write_text(before + '# changed\n')
         self.kit = self.work / 'project'
         self.assertEqual((self.call().returncode, self.steps), (0, ALL[5:]))
+
+
+class CallsP21(Calls):
+    BUILD = 'build-se4-p21.sh'
+    SERIES = 'series-ge-proton11-19-se4-p21-release'
+    PIN_ID = 'ge-proton11-19-se4-p21'
+    KIT = 'SE4_P21_PROJECT_KIT'
 
 
 class Identity(unittest.TestCase):

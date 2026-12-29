@@ -671,6 +671,10 @@ fi
 if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
   provenance_lines+=("FFmpeg HLS and RTMP companion SHA-256: $PIN_FFMPEG_HLS_RTMP_PATCH_SHA256")
 fi
+while IFS=$'\t' read -r late_key late_name late_label late_file; do
+  late_sha="PIN_FFMPEG_${late_key}_PATCH_SHA256"
+  provenance_lines+=("FFmpeg $late_label companion SHA-256: ${!late_sha}")
+done < <(pinned_ge_ffmpeg_late_companions)
 if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
   provenance_lines+=("GE patches skipped by the pin (path:SHA-256): $PIN_GE_SKIP_PATCHES")
   skip_forms="$(pinned_ge_ge_skip_forms_value "$STATE_DIR/protonprep-valve-staging.generated.sh")"

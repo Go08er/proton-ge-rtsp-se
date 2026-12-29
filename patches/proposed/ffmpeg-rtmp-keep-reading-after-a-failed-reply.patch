@@ -1,0 +1,210 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [PATCH] avformat/rtmpproto: keep reading after a failed acknowledgement or pong
+
+When a server closed before the player caught up, a failed reply
+discarded a complete message and cut off the rest of the stream.
+
+Save the first write error and read the remaining messages without
+sending more acknowledgements, pongs or bandwidth replies. Report
+the error even if the socket now returns EOF. A normal Play.Stop or
+UnpublishNotify still ends playback cleanly. Cancellation and
+timeouts take effect at once.
+
+A server that only stopped receiving may never send again. Wait at
+most 0.4 seconds for each further message so that the viewer sees
+the error soon. The thread's deadline applies under TLS as well.
+
+The protocol lists gave readers no way to tell when a connection
+close could end playback normally. Describe the two options, their
+defaults and the conditions for a clean end over TCP and TLS.
+
+This is not an upstream FFmpeg commit.
+---
+diff --git a/doc/protocols.texi b/doc/protocols.texi
+index ac5299aad2ed6a96a8492facba0a78ec1b2a03b5..06d07ee1bbabc061ba584a962d68b0aeb0859617 100644
+--- a/doc/protocols.texi
++++ b/doc/protocols.texi
+@@ -949,6 +949,12 @@ list of fourcc values, like @code{hvc1,av01,vp09} for multiple codecs
+ or @code{hvc1} for only one codec. The specified list will be presented
+ in the "fourCcLive" property of the Connect Command Message.
+ 
++@item rtmp_eof_on_close
++After @code{NetStream.Play.Start}, treat a clean TCP close between complete
++messages as end of input. RTMPS requires a @code{close_notify} alert from
++the peer (GnuTLS only). A close after a failed reply still reports an error.
++Disabled by default.
++
+ @item rtmp_flashver
+ Version of the Flash plugin used to run the SWF player. The default
+ is LNX 9,0,124,2. (When publishing, the default is FMLE/3.0 (compatible;
+@@ -2026,6 +2032,10 @@ the host name is validated as well.)
+ This is disabled by default since it requires a CA database to be
+ provided by the caller in many cases.
+ 
++@item close_notify_eof
++Require the peer's @code{close_notify} alert for a clean end of input.
++A bare TCP close is an error. GnuTLS only. Disabled by default.
++
+ @item cert_file, cert=@var{filename}
+ A file containing a certificate to use in the handshake with the peer.
+ (When operating as server, in listen mode, this is more often required
+diff --git a/libavformat/rtmpproto.c b/libavformat/rtmpproto.c
+index 5a4c377d26f8cd550d28a24cca504a93acf467c3..9cab9a652b9cbdaff1940914957248d368906703 100644
+--- a/libavformat/rtmpproto.c
++++ b/libavformat/rtmpproto.c
+@@ -35,6 +35,7 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/random_seed.h"
++#include "libavutil/time.h"
+ #include "avformat.h"
+ #include "internal.h"
+ 
+@@ -56,6 +57,7 @@
+ #define FLASHVER_MAX_LENGTH 64
+ #define RTMP_PKTDATA_DEFAULT_SIZE 4096
+ #define RTMP_HEADER 11
++#define REPLY_ERROR_WAIT 400000 ///< in microseconds, for each message after a failed reply
+ 
+ /** RTMP protocol handler state */
+ typedef enum {
+@@ -137,6 +139,7 @@ typedef struct RTMPContext {
+     int           eof_on_close;               ///< report a clean end of the connection between messages as the end of the stream
+     int           eof_confirmed;              ///< this connection can tell a clean end from a cut
+     int           play_started;               ///< the server has reported NetStream.Play.Start on this connection
++    int           reply_error;                ///< failed acknowledgement or pong while media may still be readable
+     int           read_error;                 ///< with eof_on_close, the error that every later read returns
+ } RTMPContext;
+ 
+@@ -929,6 +932,23 @@ static int gen_publish(URLContext *s, RTMPContext *rt)
+     return rtmp_send_packet(rt, &pkt, 1);
+ }
+ 
++static int send_reply(URLContext *s, RTMPPacket *pkt)
++{
++    RTMPContext *rt = s->priv_data;
++    int ret = rtmp_send_packet(rt, pkt, 0);
++
++    if (ret >= 0 || !rt->is_input || rt->listen ||
++        ret == AVERROR(ENOMEM) || ret == AVERROR(ETIMEDOUT))
++        return ret;
++    if (ret == AVERROR_EXIT || ff_check_interrupt(&s->interrupt_callback))
++        return AVERROR_EXIT;
++
++    /* The server may have sent more media and even Play.Stop before closing. */
++    rt->reply_error = ret == AVERROR_EOF ? AVERROR(EIO) : ret;
++    av_log(s, AV_LOG_DEBUG, "RTMP reply failed: %s\n", av_err2str(rt->reply_error));
++    return 0;
++}
++
+ /**
+  * Generate ping reply and send it to the server.
+  */
+@@ -943,6 +963,8 @@ static int gen_pong(URLContext *s, RTMPContext *rt, RTMPPacket *ppkt)
+                ppkt->size);
+         return AVERROR_INVALIDDATA;
+     }
++    if (rt->reply_error)
++        return 0;
+ 
+     if ((ret = ff_rtmp_packet_create(&pkt, RTMP_NETWORK_CHANNEL,RTMP_PT_USER_CONTROL,
+                                      ppkt->timestamp + 1, 6)) < 0)
+@@ -952,7 +974,7 @@ static int gen_pong(URLContext *s, RTMPContext *rt, RTMPPacket *ppkt)
+     bytestream_put_be16(&p, 7); // PingResponse
+     bytestream_put_be32(&p, AV_RB32(ppkt->data+2));
+ 
+-    return rtmp_send_packet(rt, &pkt, 0);
++    return send_reply(s, &pkt);
+ }
+ 
+ /**
+@@ -1032,7 +1054,7 @@ static int gen_bytes_read(URLContext *s, RTMPContext *rt, uint32_t ts)
+     p = pkt.data;
+     bytestream_put_be32(&p, rt->bytes_read);
+ 
+-    return rtmp_send_packet(rt, &pkt, 0);
++    return send_reply(s, &pkt);
+ }
+ 
+ static int gen_fcsubscribe_stream(URLContext *s, RTMPContext *rt,
+@@ -2257,13 +2279,14 @@ static int handle_invoke(URLContext *s, RTMPPacket *pkt)
+         if ((ret = handle_invoke_status(s, pkt)) < 0)
+             return ret;
+     } else if (ff_amf_match_string(pkt->data, pkt->size, "onBWDone")) {
+-        if ((ret = gen_check_bw(s, rt)) < 0)
++        if (!rt->reply_error && (ret = gen_check_bw(s, rt)) < 0)
+             return ret;
+     } else if (ff_amf_match_string(pkt->data, pkt->size, "releaseStream") ||
+                ff_amf_match_string(pkt->data, pkt->size, "FCPublish")     ||
+                ff_amf_match_string(pkt->data, pkt->size, "publish")       ||
+                ff_amf_match_string(pkt->data, pkt->size, "play")          ||
+-               ff_amf_match_string(pkt->data, pkt->size, "_checkbw")      ||
++               (!rt->reply_error &&
++                ff_amf_match_string(pkt->data, pkt->size, "_checkbw"))    ||
+                ff_amf_match_string(pkt->data, pkt->size, "createStream")) {
+         if ((ret = send_invoke_response(s, pkt)) < 0)
+             return ret;
+@@ -2518,29 +2541,34 @@ static int get_packet(URLContext *s, int for_header)
+     for (;;) {
+         RTMPPacket rpkt = { 0 };
+         uint8_t hdr;
++        int64_t deadline = ff_get_thread_wake_deadline();
++        int64_t limit    = av_gettime_relative() + REPLY_ERROR_WAIT;
+ 
++        /* After a failed reply, read what has arrived but do not wait long for more.
++         * The thread's deadline also ends the wait below TLS. Keep a shorter one. */
++        if (rt->reply_error && (!deadline || limit < deadline))
++            avformat_set_thread_wake_deadline(limit);
+         ret = ffurl_read(rt->stream, &hdr, 1);
++        if (ret == 1)
++            ret = ff_rtmp_packet_read_internal(rt->stream, &rpkt,
++                                               rt->in_chunk_size, &rt->prev_pkt[0],
++                                               &rt->nb_prev_pkt[0], hdr);
++        avformat_set_thread_wake_deadline(deadline);
++        /* The failed write may have consumed the socket error, leaving just EOF. */
++        if (ret <= 0 && rt->reply_error)
++            return ff_check_interrupt(&s->interrupt_callback) ? AVERROR_EXIT : rt->reply_error;
+         if (ret == AVERROR_EOF && is_clean_end(s)) {
+             rt->state = STATE_STOPPED;
+             return AVERROR_EOF;
+         }
+-        if (ret != 1)
+-            return AVERROR(EIO);
+-        if ((ret = ff_rtmp_packet_read_internal(rt->stream, &rpkt,
+-                                                rt->in_chunk_size, &rt->prev_pkt[0],
+-                                                &rt->nb_prev_pkt[0], hdr)) <= 0) {
+-            if (ret == 0) {
+-                return AVERROR(EAGAIN);
+-            } else {
+-                return AVERROR(EIO);
+-            }
+-        }
++        if (ret <= 0)
++            return ret == 0 ? AVERROR(EAGAIN) : AVERROR(EIO);
+ 
+         // Track timestamp for later use
+         rt->last_timestamp = rpkt.timestamp;
+ 
+         rt->bytes_read += ret;
+-        if (rt->bytes_read - rt->last_bytes_read > rt->receive_report_size) {
++        if (!rt->reply_error && rt->bytes_read - rt->last_bytes_read > rt->receive_report_size) {
+             av_log(s, AV_LOG_DEBUG, "Sending bytes read report\n");
+             if ((ret = gen_bytes_read(s, rt, rpkt.timestamp + 1)) < 0) {
+                 ff_rtmp_packet_destroy(&rpkt);
+@@ -2554,7 +2582,7 @@ static int get_packet(URLContext *s, int for_header)
+         // At this point we must check if we are in the seek state and continue
+         // with the next packet. handle_invoke will get us out of this state
+         // when the right message is encountered
+-        if (rt->state == STATE_SEEKING) {
++        if (rt->state == STATE_SEEKING && ret != AVERROR_EXIT && ret != AVERROR(ETIMEDOUT)) {
+             ff_rtmp_packet_destroy(&rpkt);
+             // We continue, let the natural flow of things happen:
+             // AVERROR(EAGAIN) or handle_invoke gets us out of here
+@@ -2784,6 +2812,7 @@ reconnect:
+         (!strcmp(proto, "rtmp") ||
+          (!strcmp(proto, "rtmps") && av_opt_set_int(rt->stream->priv_data, "close_notify_eof", 1, 0) >= 0));
+     rt->play_started = 0;
++    rt->reply_error = 0;
+ 
+     if (rt->swfverify) {
+         if ((ret = rtmp_calc_swfhash(s)) < 0)

@@ -25,6 +25,7 @@ P8 = ROOT / "config/ge-proton11-12-se4-p8.env"
 P13 = ROOT / "config/ge-proton11-14-se4-p13.env"
 P19 = ROOT / "config/ge-proton11-16-se4-p19.env"
 P20 = ROOT / "config/ge-proton11-19-se4-p20.env"
+P21 = ROOT / "config/ge-proton11-19-se4-p21.env"
 REPEAL = "was repealed with the dual-DXVK mode (SE4-P16 commit C)"
 STOCK_KEYS = ("PIN_STOCK_PROTON_SHA256", "PIN_STOCK_DXVK_COMMIT", "PIN_STOCK_DXVK_FILES")
 
@@ -143,8 +144,13 @@ class LauncherPolicyTests(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), ["upstream", "none", "[]", hashlib.sha256(b"").hexdigest(), "live",
                                                       "stock", "[]"])
 
-    def test_p20_pin_is_upstream_with_the_stock_reference(self):
-        result = shell(P20, 'printf "%s\\n" "$PIN_PROTON_LAUNCHER_POLICY"; pinned_ge_launcher_patch_record; '
+    def test_p20_and_p21_pins_are_upstream_with_the_stock_reference(self):
+        for pin in (P20, P21):
+            with self.subTest(pin=pin.name):
+                self.upstream_with_the_stock_reference(pin)
+
+    def upstream_with_the_stock_reference(self, pin):
+        result = shell(pin, 'printf "%s\\n" "$PIN_PROTON_LAUNCHER_POLICY"; pinned_ge_launcher_patch_record; '
                        'printf "[%s]\\n" "$(pinned_ge_launcher_patch_files)"; pinned_ge_launcher_patch_sha256; '
                        'pinned_ge_policy_is_repealed_dxvk_legacy || echo live; pinned_ge_require_stock_dxvk_reference && echo stock; '
                        'printf "[%s]\\n" "${PIN_DXVK_LEGACY_COMMIT:-}${PIN_DXVK_LEGACY_MAKEFILE_BLOB:-}"')

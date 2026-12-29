@@ -2,8 +2,8 @@
 
 For a clickable list with a plain-English explanation of each change, start
 with the [patch index](../patches/README.md). The patch index describes
-SE3's patches only; it has no entries for SE4-P13 or SE4-P20.1. For
-SE4-P20.1, read the headers of the patches in its series (see below). This page
+SE3's patches only; it has no entries for SE4-P13, SE4-P20.1 or SE4-P21. For
+SE4-P21, read the headers of the patches in its series (see below). This page
 explains selection and replay rather than requiring you to browse the raw
 `series` manifests.
 
@@ -17,19 +17,21 @@ order. See [building](BUILDING.md) for the supported preparation workflow.
 
 Two pairs of pin and series matter on `main`.
 
-**SE4-P20.1, the newest pre-release** (GE-Proton11-19 base, tag `se4-p20.1`;
-SE4-P20 with one repair; see [DEVELOPMENT.md](DEVELOPMENT.md)):
+**SE4-P21, the newest pre-release** (GE-Proton11-19 base, tag `se4-p21`;
+SE4-P20.1 with three repairs; see [DEVELOPMENT.md](DEVELOPMENT.md)):
 
-- [Base/build pin](../config/ge-proton11-19-se4-p20.env).
-- [Machine-readable Wine order](../patches/series-ge-proton11-19-se4-p20-release),
-  containing 76 patch paths relative to `patches/`. The first 68 are in
+- [Base/build pin](../config/ge-proton11-19-se4-p21.env).
+- [Machine-readable Wine order](../patches/series-ge-proton11-19-se4-p21-release),
+  containing 77 patch paths relative to `patches/`. The first 68 are in
   `patches/ge-proton11-18-se4-p20/` (the directory name is historical), the
-  last eight, 0133 to 0140, in `patches/ge-proton11-19-se4-p20/`. SE4-P20
-  had the same series without 0140.
+  next eight, 0133 to 0140, in `patches/ge-proton11-19-se4-p20/`, and the
+  last, 0141, in `patches/ge-proton11-19-se4-p21/`. SE4-P20.1's
+  series, `patches/series-ge-proton11-19-se4-p20-release`, has the first 76
+  (SE4-P20: 75, without 0140).
 - The list of the finished Wine files,
-  [`config/wine-files-ge-proton11-19-se4-p20.tsv`](../config/wine-files-ge-proton11-19-se4-p20.tsv).
+  [`config/wine-files-ge-proton11-19-se4-p21.tsv`](../config/wine-files-ge-proton11-19-se4-p21.tsv).
 
-The [source-build entrypoint](../scripts/build-se4-p20.sh) selects both files.
+The [source-build entrypoint](../scripts/build-se4-p21.sh) selects both files.
 The pin doesn't bind the Wine series itself: `scripts/verify-preparation.sh`
 does, by the digest of the series, and it also binds the pin and the list of
 the finished Wine files. The comments at the top of the series file name the
@@ -37,8 +39,8 @@ eight GE-Proton11-19 patches that the series replaces, and why.
 
 `patches/series-ge-proton11-19-se4-p20` (without `-release`) and
 `patches/series-ge-proton11-18-se4-p20` are earlier inputs of the same
-checkpoint, kept for comparison; they are not what SE4-P20 or SE4-P20.1 was
-built from.
+checkpoint, kept for comparison; they are not what SE4-P20, SE4-P20.1 or
+SE4-P21 was built from.
 
 **SE3, the pre-release before it** (GE-Proton11-11 base):
 
@@ -63,12 +65,12 @@ intentional.
 ## Follow the changes
 
 Open each path in the selected series and read its header for intent, then
-its `diff --git` sections for the actual code changes. To print SE4-P20.1's
+its `diff --git` sections for the actual code changes. To print SE4-P21's
 application order and inspect one patch without applying anything, run from
 the repository root:
 
 ```sh
-awk 'NF && $1 !~ /^#/ {printf "%2d  %s\n", ++n, $0}' patches/series-ge-proton11-19-se4-p20-release
+awk 'NF && $1 !~ /^#/ {printf "%2d  %s\n", ++n, $0}' patches/series-ge-proton11-19-se4-p21-release
 git apply --stat -- patches/ge-proton11-19-se4-p20/0133-winedmo-keep-streams-on-one-timeline-open-one-hls-variant-and-play-rtmp.patch
 ```
 
@@ -77,15 +79,16 @@ For SE3, use `patches/series-ge-proton11-11-se3` and a patch from
 
 The Wine series covers transport and source lifecycle, seeking and Media
 Session demand, audio clocks, MediaEngine state, the source reader and
-diagnostics; SE3's also covers WineWayland VR extensions, which SE4-P20.1's
+diagnostics; SE3's also covers WineWayland VR extensions, which SE4-P21's
 series doesn't patch. It is reviewable, but not
 uniformly one fix per patch: 0001 to 0011 and 0013 are consolidated "retain"
 patches that re-derive earlier behavior against GE-Proton11, and 0002 bundles
 several queue and buffering behaviors; they need particular care. In
-SE4-P20.1, the seven patches 0133 to 0139 are each one module of Media
+SE4-P21, the seven patches 0133 to 0139 are each one module of Media
 Foundation and also bundle several changes; 0133 alone keeps streams on one
 timeline, opens one HLS quality and plays RTMP. 0140 is a later repair in
-`winedmo`, not one for a module. Later patches can refine earlier behavior, so
+`winedmo`, not one for a module. 0141 is SE4-P21's one new Wine patch, in
+`winedmo`, for an HLS address that may not be opened. Later patches can refine earlier behavior, so
 review the complete selected series as well as individual diffs. A clean
 replay alone is not proof of correctness or playback compatibility.
 
@@ -94,27 +97,31 @@ replay alone is not proof of correctness or playback compatibility.
 - [Source preparation](../scripts/prepare-pinned-ge-source.sh) inserts our
   Wine hook immediately after GE's `ge-video-rework` set. The rest of GE's
   preparation still follows its driver; this is not a series for bare Wine.
-  For SE4-P20.1, eight of GE's own patches are skipped there, each only if its
+  For SE4-P21, eight of GE's own patches are skipped there, each only if its
   content matches the sha256 in the pin (`PIN_GE_SKIP_PATCHES`).
 - The [Wine hook](../scripts/apply-pinned-rtsp-series.sh) first applies the
   pin's separate GE media-cleanup normalization, then checks and applies the
   selected Wine patches in order, with Git validation and zero GNU patch fuzz.
-  It is the same script for SE3 and SE4-P20.1.
+  It is the same script for SE3 and SE4-P21.
 - [FFmpeg source patches and explanations](../patches/ffmpeg-security/README.md#patch-by-patch-guide)
   have their own [machine-readable order](../patches/ffmpeg-security/series), separate from Wine.
-- SE4-P20.1 pins eleven further FFmpeg patches in `patches/proposed/`, each
-  bound in the pin by its sha256 and the Git blobs of the files it leaves; one
-  of them, `ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch`, is
-  new and is applied last. The list is in [DEVELOPMENT.md](DEVELOPMENT.md).
+- SE4-P21 pins SE4-P20.1's eleven further FFmpeg patches in
+  `patches/proposed/`, each bound in the pin by its sha256 and the Git blobs
+  of the files it leaves; the last of them is
+  `ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch`.
+  SE4-P21 adds two more there, bound in the same way:
+  `ffmpeg-rtmp-keep-reading-after-a-failed-reply.patch` and, applied last,
+  `ffmpeg-http-stop-retrying-a-host-that-does-not-exist.patch`. The list is in
+  [DEVELOPMENT.md](DEVELOPMENT.md).
   SE3 pins six FFmpeg build/companion modules there.
 - [FFmpeg build integration](../patches/ffmpeg-build/README.md) has a separate
   [machine-readable order](../patches/ffmpeg-build/series) affecting GE's
-  `Makefile.in`. SE4-P20.1 doesn't apply the crypto build patch: GE-Proton11-19's
+  `Makefile.in`. SE4-P21 doesn't apply the crypto build patch: GE-Proton11-19's
   `Makefile.in` already enables FFmpeg's crypto protocol, and also RTMP and
   RTMPS, which the build requires exactly (`PIN_FFMPEG_CRYPTO_MODULE=absent`,
   `PIN_FFMPEG_GE_EXTRA_PROTOCOLS=rtmp,rtmps`).
-- Launcher behavior is a separate pin policy. SE4-P20.1 and SE3 use GE's
-  unchanged launcher. SE4-P20.1 also ships GE-Proton11-19's DXVK unchanged;
+- Launcher behavior is a separate pin policy. SE4-P21 and SE3 use GE's
+  unchanged launcher. SE4-P21 also ships GE-Proton11-19's DXVK unchanged;
   the build checks its files against the stock GE-Proton11-19 release
   (`scripts/verify-single-dxvk.py`). The launcher patches in `patches/proton/`
   are not applied.

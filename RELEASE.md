@@ -1,6 +1,6 @@
 # SE3 — GE-Proton11-11 RTSP prerelease
 
-This page is SE3's. The newest pre-release is SE4-P20.1; what it contains and
+This page is SE3's. The newest pre-release is SE4-P21; what it contains and
 its known issues are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 Experimental x86_64 Linux prerelease on the GE-Proton11-11 base, built and
@@ -185,8 +185,8 @@ Known limits:
   keep only their newest parts, and RTSP don't have this fault (known from
   the source). SE2 has the same code (not tested), so it is no way out here. Two
   ways out: stock GE-Proton (GE-Proton11-19 was tested), which plays these
-  recordings near the live end at once, or SE4-P20.1, the newest pre-release,
-  which has the repair.
+  recordings near the live end at once, or SE4-P20.1 or SE4-P21, the newest
+  pre-release, which have the repair.
 - The unattended source-build wrapper needs a fresh-setup receipt that this
   repository's tooling does not produce on its own; see
   [building](docs/BUILDING.md).

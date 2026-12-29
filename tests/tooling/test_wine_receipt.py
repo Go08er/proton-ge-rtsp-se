@@ -27,8 +27,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(GATE))
 import fresh_setup  # noqa: E402
 
-PIN = 'config/ge-proton11-19-se4-p20.env'
-SERIES = 'patches/series-ge-proton11-19-se4-p20-release'
+PIN = 'config/ge-proton11-19-se4-p21.env'
+SERIES = 'patches/series-ge-proton11-19-se4-p21-release'
 BUILD = (ROOT / 'scripts/build-pinned-ge.sh').read_text()
 VALUES = dict(line.split('=', 1) for line in (ROOT / PIN).read_text().splitlines() if '=' in line and not line.startswith('#'))
 IMAGE = VALUES['PIN_STEAMRT_IMAGE_ID']

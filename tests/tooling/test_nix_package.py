@@ -33,8 +33,8 @@ class PackageArguments(unittest.TestCase):
 
     def test_default_uses_pinned_release_not_nixpkgs_src(self):
         result = self.evaluate()
-        self.assertTrue(result['url'].endswith('/se4-p20.1/proton-ge-11-19-rtsp-se4-p20.1.tar.gz'))
-        self.assertEqual(result['hash'], 'sha256-GhHsRSrl4Y5RzQ5vM/ekAzeHzTB/W4SWJ3EpWaLOpG0=')
+        self.assertTrue(result['url'].endswith('/se4-p21/proton-ge-11-19-rtsp-se4-p21.tar.gz'))
+        self.assertEqual(result['hash'], 'sha256-/yQvYBigc8KQLhVBguiifzVk/ndblX+NAc608BZEILs=')
 
     def test_explicit_local_archive(self):
         self.assertEqual(self.evaluate('{ localArchive = "synthetic-local-archive"; }'),

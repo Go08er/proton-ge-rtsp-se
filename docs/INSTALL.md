@@ -1,33 +1,34 @@
 # Installation
 
-SE4-P20.1 and SE3 are experimental pre-releases, intended for people
+SE4-P21, SE4-P20.1 and SE3 are experimental pre-releases, intended for people
 comfortable debugging Proton. Keep another compatibility tool available.
 Nothing here promises a specific VR runtime or headset setup will work.
 
-SE4-P20.1 is the newest pre-release; SE4 will be the first full release.
-SE4-P20.1 is SE4-P20 with one repair. How to install SE3 is under "SE3" below.
+SE4-P21 is the newest pre-release; SE4 will be the first full release.
+SE4-P21 is SE4-P20.1 with three repairs. How to install SE4-P20.1 and SE3 is
+under "SE4-P20.1" and "SE3" below.
 
-## SE4-P20.1
+## SE4-P21
 
 ### Manual Steam installation
 
-Exit Steam first. Download `proton-ge-11-19-rtsp-se4-p20.1.tar.gz`
-(599,478,865 bytes) and `SHA256SUMS` from the
-[SE4-P20.1 pre-release](https://github.com/Go08er/proton-ge-rtsp-se/releases/tag/se4-p20.1);
+Exit Steam first. Download `proton-ge-11-19-rtsp-se4-p21.tar.gz`
+(599,462,959 bytes) and `SHA256SUMS` from the
+[SE4-P21 pre-release](https://github.com/Go08er/proton-ge-rtsp-se/releases/tag/se4-p21);
 run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory.
 It must report the package as `OK`. Its SHA-256 is
-`1a11ec452ae5e18e51cd0e6f33f7a4033787cd307f5b849627712959a2cea46d`.
+`ff242f6018a073c2902e154182e8a27f3564fe775b957f8d01ceb4f0164420bb`.
 Extract it into `compatibilitytools.d` without overwriting an existing tool:
 
 ```sh
 mkdir -p "$HOME/.local/share/Steam/compatibilitytools.d"
-tar -xzf proton-ge-11-19-rtsp-se4-p20.1.tar.gz \
+tar -xzf proton-ge-11-19-rtsp-se4-p21.tar.gz \
   -C "$HOME/.local/share/Steam/compatibilitytools.d"
 ```
 
 Start Steam yourself. In the game's Properties → Compatibility menu, select
-`proton-ge-11-19-rtsp-se4-p20.1`. If you used SE4-P20 before, you have to
-select SE4-P20.1 there once; SE4-P20 can stay installed beside it. If you use
+`proton-ge-11-19-rtsp-se4-p21`. If you used SE4-P20.1 before, you have to
+select SE4-P21 there once; SE4-P20.1 can stay installed beside it. If you use
 Flatpak Steam, use its own compatibility tool directory instead.
 
 The file `RTSP-GE-BUILD.txt` in the package calls it "0 (local game-test
@@ -37,10 +38,10 @@ effect on what is compiled.
 
 ### NixOS prebuilt package
 
-Use the tag `se4-p20.1`:
+Use the tag `se4-p21`:
 
 ```nix
-inputs.rtsp-se.url = "github:Go08er/proton-ge-rtsp-se/se4-p20.1";
+inputs.rtsp-se.url = "github:Go08er/proton-ge-rtsp-se/se4-p21";
 
 # In the NixOS configuration, with rtsp-se passed through specialArgs:
 imports = [ rtsp-se.nixosModules.default ];
@@ -49,15 +50,15 @@ programs.proton-ge-rtsp.enable = true;
 
 The package can also be used directly, and the notes on `extraCompatPackages`
 are the same as for SE3 (see below). If you follow `main` without a tag, you
-move from SE3 to SE4-P20.1 at your next update. To stay on SE3, name the tag
-`se3`. Both flakes define the same module option, so don't import both modules:
-to keep SE4-P20.1 and SE3 side by side, add both `prebuilt` packages to
-`programs.steam.extraCompatPackages` instead.
+move to SE4-P21 at your next update. To stay on an older version, name its
+tag, `se4-p20.1` or `se3`. The flakes define the same module option, so don't
+import two of their modules: to keep two versions side by side, add both
+`prebuilt` packages to `programs.steam.extraCompatPackages` instead.
 
-### Your own SE4-P20.1 build
+### Your own SE4-P21 build
 
-Build it as described in [BUILDING.md](BUILDING.md#build-se4-p201-main). A good
-build ends with `Verified local build: …/proton-ge-11-19-rtsp-se4-p20.1.tar.gz`.
+Build it as described in [BUILDING.md](BUILDING.md#build-se4-p21-main). A good
+build ends with `Verified local build: …/proton-ge-11-19-rtsp-se4-p21.tar.gz`.
 Check the package as described there before its first start: Proton adds
 files to the folder when it starts, and the check fails after that. Then
 install your own archive as above, or wrap it in the Nix package:
@@ -65,18 +66,28 @@ install your own archive as above, or wrap it in the Nix package:
 ```nix
 programs.proton-ge-rtsp.package = pkgs.callPackage
   "${rtsp-se}/nix/prebuilt.nix" {
-    localArchive = /path/to/your/verified/proton-ge-11-19-rtsp-se4-p20.1.tar.gz;
+    localArchive = /path/to/your/verified/proton-ge-11-19-rtsp-se4-p21.tar.gz;
   };
 ```
 
 ### Differences from SE3 and SE4-P13 for the user
 
 - There is only one DXVK, GE-Proton11-19's, for every game. SE4-P13's switch
-  `PROTON_DXVK_LEGACY` and the second DXVK are gone; SE4-P20.1 uses GE's
+  `PROTON_DXVK_LEGACY` and the second DXVK are gone; SE4-P21 uses GE's
   launcher unchanged.
 - `PROTON_HLS_UNCAP=1` lifts the 1080-line limit of the HLS quality choice.
-- What SE4-P20.1 changes and its known issues are in
+- What SE4-P21 changes and its known issues are in
   [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## SE4-P20.1
+
+SE4-P20.1 stays available on its
+[pre-release page](https://github.com/Go08er/proton-ge-rtsp-se/releases/tag/se4-p20.1).
+Install it as SE4-P21 above, with these names: the package
+`proton-ge-11-19-rtsp-se4-p20.1.tar.gz` (599,478,865 bytes, SHA-256
+`1a11ec452ae5e18e51cd0e6f33f7a4033787cd307f5b849627712959a2cea46d`), the tool
+`proton-ge-11-19-rtsp-se4-p20.1` and the Nix tag `se4-p20.1`. It lacks the three
+repairs of SE4-P21 (see [DEVELOPMENT.md](DEVELOPMENT.md)).
 
 ## SE3
 

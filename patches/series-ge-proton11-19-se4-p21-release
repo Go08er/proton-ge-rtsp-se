@@ -1,0 +1,102 @@
+# SE4-P21 on GE-Proton11-19 (GE ba902cca, Wine 7f082c6b, staging 6cc805ea, FFmpeg 9047fa1b).
+# The first 76 patches are those of series-ge-proton11-19-se4-p20-release (SE4-P20.1), unchanged and in the same order. The
+# one after them, 0141, is in ge-proton11-19-se4-p21/ and is a repair in winedmo. The finished files are listed in
+# config/wine-files-ge-proton11-19-se4-p21.tsv.
+# The build tooling must sha256-check and skip these eight GE patches (any other content under the same path stops):
+#   patches/wine-hotfixes/pending/rtworkq-dont-hold-queues-section-during-system-queue-shutdown.patch
+#     fa65977bda168c863cffea3faa0643f21c0f990524e7e90fe1105794e501bc7d (0025 replaces it, as before)
+#   patches/ge-video-rework/0149-winedmo-drop-packets-and-requests-from-before-a-seek.patch
+#     d70e5bcebe5f8d5b6fa1b3f97812dcc3d7e104c5d79decdbea5ca174918d3e0d (0002 covers it, as before)
+#   patches/ge-video-rework/0153-winedmo-map-demuxer-stream-indices-to-exposed-streams.patch
+#     dd77e2a9700e5954fe3e6b10e8fb51fb5601617cc5a8c112e88dad2de8e17fb0 (0002 already looks streams up by their demuxer
+#     index, in the demux thread and in Start())
+#   patches/ge-video-rework/0154-winedmo-report-endless-http-streams-as-live.patch
+#     1dedf1f377b3470c322bcce2cad07d21e45835e7a5f289ea44bd156cbb8b1785 (0001/0002 report every http(s) source without a
+#     duration as live; unlike GE, that includes live HLS, as in SE4-P19)
+#   patches/ge-video-rework/0155-winedmo-play-rtmp-streams.patch
+#     78187aab7fd38e899cb5d73012d7bbbe5832e365253100bf7e1d212909c378b4 (0133 plays RTMP)
+#   patches/ge-video-rework/0156-winedmo-play-one-variant-of-a-multivariant-hls-playlist.patch
+#     575096e0eaf9b5916eee9091af7b91c0a61f414d685cf62bb15c23951c05979c (0133 does this)
+#   patches/ge-video-rework/0157-winedmo-open-only-the-chosen-variant-of-a-multivariant-hls-playlist.patch
+#     9b8c6cd56abd35cfdf514a3cc9fe8fa83c98c5bec9ee6aa7f542469da28b44aa (0133 does this)
+#   patches/ge-video-rework/0158-winedmo-answer-sample-requests-made-after-a-queued-start.patch
+#     47004bc4676c62f56b69c3516bd40339d418d3995fc68a4b1249893cbe2f4df0 (built on 0149; 0002 keeps a request made
+#     before a queued start as a token and serves it after the start, instead of dropping it)
+
+ge-proton11-18-se4-p20/0001-winedmo-retain-bounded-network-and-origin-contract.patch
+ge-proton11-18-se4-p20/0002-winedmo-retain-generation-queues-and-adaptive-buffer.patch
+ge-proton11-18-se4-p20/0003-winedmo-retain-native-decoder-coordinates-and-parser-drain.patch
+ge-proton11-18-se4-p20/0004-winedmo-retain-codec-admission-and-format-validation.patch
+ge-proton11-18-se4-p20/0005-mfreadwrite-retain-reader-error-layout-and-origin-contract.patch
+ge-proton11-18-se4-p20/0006-mf-retain-session-lifecycle-and-demand-accounting.patch
+ge-proton11-18-se4-p20/0007-mf-retain-sar-flush-demand-and-marker-ownership.patch
+ge-proton11-18-se4-p20/0008-mfmediaengine-retain-control-intent-and-buffering-events.patch
+ge-proton11-18-se4-p20/0009-mfmediaengine-retain-render-clock-frame-demand.patch
+ge-proton11-18-se4-p20/0010-mfsrcsnk-retain-source-origin-and-queued-tail-drain.patch
+ge-proton11-18-se4-p20/0011-mfplat-retain-failed-async-result-status.patch
+ge-proton11-18-se4-p20/0013-mf-tests-retain-held-marker-context.patch
+ge-proton11-18-se4-p20/0021-mf-stop-clock-after-terminal-start-error.patch
+ge-proton11-18-se4-p20/0022-winedmo-defer-read-ahead-data-errors.patch
+ge-proton11-18-se4-p20/0023-winedmo-interrupt-stalled-read-on-seek.patch
+ge-proton11-18-se4-p20/0024-winedmo-adopt-ge-http-reconnect.patch
+ge-proton11-18-se4-p20/0025-rtworkq-shut-down-system-queues-without-holding-the-lock.patch
+ge-proton11-18-se4-p20/0026-winedmo-let-wm-reader-seek-read-while-flushing.patch
+ge-proton11-18-se4-p20/0027-winedmo-serialise-quartz-parser-seeks-and-rewind-on-restart.patch
+ge-proton11-18-se4-p20/0028-winedmo-activate-selected-streams-before-start.patch
+ge-proton11-18-se4-p20/0029-winedmo-default-raw-flac-bits-per-sample.patch
+ge-proton11-18-se4-p20/0030-winedmo-map-mpeg4-and-msmpeg4-fourcc-aliases.patch
+ge-proton11-18-se4-p20/0031-mfmediaengine-report-unplayable-topology-as-src-not-supported.patch
+ge-proton11-18-se4-p20/0032-winedmo-reconnect-every-direct-http-source-and-retry-5xx-at-open.patch
+ge-proton11-18-se4-p20/0033-winedmo-report-live-rtsp-end-as-network-error.patch
+ge-proton11-18-se4-p20/0034-winedmo-timestamp-multipart-mjpeg-by-arrival.patch
+ge-proton11-18-se4-p20/0035-winedmo-probe-audio-streams-missing-format.patch
+ge-proton11-18-se4-p20/0036-qasf-flush-every-stream-when-seeking.patch
+ge-proton11-18-se4-p20/0037-wmvcore-pace-async-delivery-from-the-start-position.patch
+ge-proton11-18-se4-p20/0038-mfplat-close-the-category-key-after-enumerating-transforms.patch
+ge-proton11-18-se4-p20/0041-winedmo-give-up-on-a-silent-http-server-sooner.patch
+ge-proton11-18-se4-p20/0042-winedmo-ignore-empty-input-samples.patch
+ge-proton11-18-se4-p20/0043-winedmo-decouple-the-descriptor-selection-from-active-streams.patch
+ge-proton11-18-se4-p20/0044-winedmo-continue-live-hls-timeline-across-discontinuities.patch
+ge-proton11-18-se4-p20/0046b-mfmediaengine-recheck-the-state-after-the-handlers-and-ignore-a-stale-end.patch
+ge-proton11-18-se4-p20/0048-mf-never-hold-the-audio-renderer-lock-across-audio-driver-calls.patch
+ge-proton11-18-se4-p20/0051b-mfmediaengine-do-not-raise-notifications-of-a-replaced-source.patch
+ge-proton11-18-se4-p20/0060-mfmediaengine-a-failed-start-is-not-the-start-of-the-source.patch
+ge-proton11-18-se4-p20/0065-mf-start-a-stopped-session-on-a-stopped-presentation-clock.patch
+ge-proton11-18-se4-p20/0072-mf-mfmediaengine-name-the-presentation-of-the-session-events.patch
+ge-proton11-18-se4-p20/0082-mfmediaengine-do-not-seek-the-presentation-of-a-replaced-source.patch
+ge-proton11-18-se4-p20/0083-mfmediaengine-do-not-start-the-presentation-of-a-replaced-source.patch
+ge-proton11-18-se4-p20/0056-winedmo-deliver-hevc-parameter-sets-on-hls-init-changes.patch
+ge-proton11-18-se4-p20/0064-winedmo-wake-blocking-network-waits-when-a-source-shuts-down.patch
+ge-proton11-18-se4-p20/0067-winedmo-send-rtsp-teardown-when-a-source-is-closed.patch
+ge-proton11-18-se4-p20/0074-winedmo-hand-out-stream-format-blobs-allocated-with-cotaskmemalloc.patch
+ge-proton11-18-se4-p20/0071-mmdevapi-do-not-tear-down-the-sound-driver-at-process-exit.patch
+ge-proton11-18-se4-p20/0101-mf-start-the-audio-renderer-after-a-zero-rate-start.patch
+ge-proton11-18-se4-p20/0102-mfmediaengine-do-not-loop-a-source-that-ends-where-it-starts.patch
+ge-proton11-18-se4-p20/0103-mf-do-not-pre-fill-the-audio-renderer-at-zero-rate.patch
+ge-proton11-18-se4-p20/0104-mf-preroll-on-a-type-change-only-while-the-clock-runs.patch
+ge-proton11-18-se4-p20/0107b-winedmo-keep-reading-while-a-sample-request-waits-on-an-empty-stream.patch
+ge-proton11-18-se4-p20/0111b-winedmo-read-a-finite-source-to-its-end-while-a-stream-is-starved.patch
+ge-proton11-18-se4-p20/0112c-winedmo-read-on-while-starved-only-from-an-input-known-to-end.patch
+ge-proton11-18-se4-p20/0113-winedmo-end-a-close-delimited-http-response-at-its-orderly-close.patch
+ge-proton11-18-se4-p20/0116-mfreadwrite-report-the-stream-index-of-a-read-after-a-terminal-error.patch
+ge-proton11-18-se4-p20/0119-mf-detach-the-presentation-clock-only-from-sinks-the-session-clocked.patch
+ge-proton11-18-se4-p20/0120-mfreadwrite-report-the-failing-stream-of-an-any-stream-read-after-a-terminal-error.patch
+ge-proton11-18-se4-p20/0122-mfmediaengine-raise-the-autoplay-notifications-after-the-lock-is-released.patch
+ge-proton11-18-se4-p20/0123-mfreadwrite-end-an-asynchronous-read-after-an-empty-final-drain.patch
+ge-proton11-18-se4-p20/0124-mfreadwrite-fail-a-seek-after-a-terminal-error.patch
+ge-proton11-18-se4-p20/0125-mfreadwrite-answer-every-pending-asynchronous-read-when-the-end-of-stream-drain-fails.patch
+ge-proton11-18-se4-p20/0126-mfreadwrite-hold-asynchronous-reads-until-the-seek-boundary.patch
+ge-proton11-18-se4-p20/0127-mfsrcsnk-announce-a-stream-that-becomes-active-on-a-running-source-as-new.patch
+ge-proton11-18-se4-p20/0128-mfreadwrite-keep-an-asynchronous-seek-made-before-the-first-read.patch
+ge-proton11-18-se4-p20/0130-mfreadwrite-free-asynchronous-commands-on-their-last-release.patch
+ge-proton11-18-se4-p20/0131-mfreadwrite-report-an-asynchronous-read-of-no-readable-stream-directly.patch
+ge-proton11-18-se4-p20/0132-rtworkq-close-a-work-queue-s-pool-off-its-own-worker.patch
+ge-proton11-19-se4-p20/0133-winedmo-keep-streams-on-one-timeline-open-one-hls-variant-and-play-rtmp.patch
+ge-proton11-19-se4-p20/0134-mfsrcsnk-drop-old-samples-after-a-deselection-and-allow-a-late-pause.patch
+ge-proton11-19-se4-p20/0135-mfreadwrite-keep-the-streams-times-through-selection-changes-after-a-seek.patch
+ge-proton11-19-se4-p20/0136-mfplat-start-the-system-time-source-from-its-current-position-at-any-rate.patch
+ge-proton11-19-se4-p20/0137-mf-end-a-presentation-once-in-order-and-answer-every-command.patch
+ge-proton11-19-se4-p20/0138-mfmediaengine-show-the-last-frames-replay-from-the-start-and-end-once.patch
+ge-proton11-19-se4-p20/0139-mp3dmod-give-each-input-s-time-to-the-frame-that-starts-in-it.patch
+ge-proton11-19-se4-p20/0140-winedmo-start-a-source-without-a-length-where-it-was-opened.patch
+ge-proton11-19-se4-p21/0141-winedmo-try-the-full-hls-playlist-if-a-variant-uses-a-forbidden-or-unknown-protocol.patch

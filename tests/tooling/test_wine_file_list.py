@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The exact Wine file list: a small made-up tree, and the committed list against the release series."""
+"""The exact Wine file list: a small made-up tree, and the committed lists against their series."""
 import hashlib
 from pathlib import Path
 import subprocess
@@ -9,8 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECK = ROOT / 'scripts/check-wine-file-list.py'
-SERIES = ROOT / 'patches/series-ge-proton11-19-se4-p20-release'
-LIST = ROOT / 'config/wine-files-ge-proton11-19-se4-p20.tsv'
+COMMITTED = (('series-ge-proton11-19-se4-p20-release', 'wine-files-ge-proton11-19-se4-p20.tsv', 45),
+             ('series-ge-proton11-19-se4-p21-release', 'wine-files-ge-proton11-19-se4-p21.tsv', 46))
 PATCH = '''--- a/dlls/a/main.c
 +++ b/dlls/a/main.c
 @@ -1 +1 @@
@@ -99,14 +99,19 @@ class MadeUpTree(unittest.TestCase):
 
 
 class CommittedList(unittest.TestCase):
-    def test_it_names_exactly_the_files_of_the_release_series(self):
-        rows = [line.split('\t') for line in LIST.read_text().splitlines() if not line.startswith('#')]
+    def test_it_names_exactly_the_files_of_its_series(self):
+        for series, names, count in COMMITTED:
+            with self.subTest(series=series):
+                self.compare(ROOT / 'patches' / series, ROOT / 'config' / names, count)
+
+    def compare(self, series, names, count):
+        rows = [line.split('\t') for line in names.read_text().splitlines() if not line.startswith('#')]
         listed = sorted(row[1] for row in rows if row[0] == 'series')
-        entries = [line for line in SERIES.read_text().splitlines() if line and not line.startswith('#')]
+        entries = [line for line in series.read_text().splitlines() if line and not line.startswith('#')]
         output = subprocess.run(['git', 'apply', '--numstat', *(str(ROOT / 'patches' / entry) for entry in entries)],
                                 text=True, capture_output=True, check=True, timeout=60).stdout
         self.assertEqual(listed, sorted({line.split('\t')[2] for line in output.splitlines()}))
-        self.assertEqual(len(listed), 45)
+        self.assertEqual(len(listed), count)
         self.assertEqual([row[1:] for row in rows if row[0] == 'generated'], [['include/config.h.in~']])
 
 

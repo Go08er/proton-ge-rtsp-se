@@ -1,0 +1,199 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [SE4-P21] winedmo: try the full HLS playlist if a variant uses a forbidden or unknown protocol
+
+An invalid address for the preferred variant stopped playback even
+when another variant worked. Let FFmpeg skip that variant on the
+full list. The allowed protocols stay the same.
+
+---
+diff --git a/dlls/mfplat/tests/network.c b/dlls/mfplat/tests/network.c
+index 2142e1e3259a4a4b9437bf249db81585202e467c..c4c2b6d815bae6e1a2332fc4aa259873e430767b 100644
+--- a/dlls/mfplat/tests/network.c
++++ b/dlls/mfplat/tests/network.c
+@@ -31,6 +31,7 @@ struct network_test
+     HANDLE reply, complete;
+     SOCKET listener;
+     BOOL rtsp, blocked_begin;
++    const char *master;
+     char request[2048];
+ };
+ 
+@@ -62,7 +63,7 @@ static ULONG WINAPI callback_Release(IMFAsyncCallback *iface)
+     if (!refcount)
+     {
+         IMFSourceResolver_Release(test->resolver);
+-        closesocket(test->listener);
++        if (test->listener != INVALID_SOCKET) closesocket(test->listener);
+         CloseHandle(test->reply);
+         CloseHandle(test->complete);
+         free(test);
+@@ -83,7 +84,25 @@ static HRESULT WINAPI callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *r
+     HRESULT hr;
+ 
+     hr = IMFSourceResolver_EndCreateObjectFromURL(test->resolver, result, &type, &object);
+-    ok(FAILED(hr), "Expected a failed network request, got %#lx.\n", hr);
++    if (test->master)
++    {
++        IMFMediaSource *source;
++
++        ok(hr == S_OK && object, "Failed to open %s, hr %#lx.\n", test->master, hr);
++        if (SUCCEEDED(hr) && object)
++        {
++            ok(type == MF_OBJECT_MEDIASOURCE, "Unexpected object type %u.\n", type);
++            hr = IUnknown_QueryInterface(object, &IID_IMFMediaSource, (void **)&source);
++            ok(hr == S_OK, "Failed to get media source, hr %#lx.\n", hr);
++            if (SUCCEEDED(hr))
++            {
++                IMFMediaSource_Shutdown(source);
++                IMFMediaSource_Release(source);
++            }
++        }
++    }
++    else
++        ok(FAILED(hr), "Expected a failed network request, got %#lx.\n", hr);
+     if (object) IUnknown_Release(object);
+     SetEvent(test->complete);
+     return S_OK;
+@@ -98,11 +117,8 @@ static const IMFAsyncCallbackVtbl callback_vtbl =
+     callback_Invoke,
+ };
+ 
+-static DWORD WINAPI server_thread(void *arg)
++static SOCKET receive_request(struct network_test *test)
+ {
+-    static const char http_reply[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+-    static const char rtsp_reply[] = "RTSP/1.0 404 Not Found\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n";
+-    struct network_test *test = arg;
+     struct timeval timeout = {5, 0};
+     DWORD receive_timeout = 3000;
+     SOCKET client;
+@@ -111,9 +127,10 @@ static DWORD WINAPI server_thread(void *arg)
+ 
+     FD_ZERO(&sockets);
+     FD_SET(test->listener, &sockets);
+-    if (select(0, &sockets, NULL, NULL, &timeout) != 1) goto done;
+-    if ((client = accept(test->listener, NULL, NULL)) == INVALID_SOCKET) goto done;
++    if (select(0, &sockets, NULL, NULL, &timeout) != 1) return INVALID_SOCKET;
++    if ((client = accept(test->listener, NULL, NULL)) == INVALID_SOCKET) return INVALID_SOCKET;
+     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (char *)&receive_timeout, sizeof(receive_timeout));
++    test->request[0] = 0;
+     while (size < sizeof(test->request) - 1)
+     {
+         if ((ret = recv(client, test->request + size, sizeof(test->request) - 1 - size, 0)) <= 0) break;
+@@ -121,10 +138,59 @@ static DWORD WINAPI server_thread(void *arg)
+         test->request[size] = 0;
+         if (strstr(test->request, "\r\n\r\n")) break;
+     }
++    return client;
++}
++
++static void send_response(SOCKET client, const char *data, int size)
++{
++    char header[128];
++    int len;
++
++    len = sprintf(header, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
++            "Content-Length: %d\r\nConnection: close\r\n\r\n", size);
++    ok(send(client, header, len, 0) == len, "Failed to send header.\n");
++    ok(send(client, data, size, 0) == size, "Failed to send response.\n");
++    closesocket(client);
++}
++
++static void serve_playlist(struct network_test *test, SOCKET client)
++{
++    static const char playlist[] = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.14,\n/audio.mp4\n#EXT-X-ENDLIST\n";
++    HMODULE module = GetModuleHandleW(NULL);
++    HRSRC resource = FindResourceW(module, L"test-aac.mp4", (const WCHAR *)RT_RCDATA);
++
++    send_response(client, test->master, strlen(test->master));
++    client = receive_request(test);
++    ok(client != INVALID_SOCKET, "Missing playlist request.\n");
++    if (client == INVALID_SOCKET) return;
++    ok(!strncmp(test->request, "GET /audio.m3u8 ", 16), "Unexpected playlist request %s.\n", test->request);
++    send_response(client, playlist, sizeof(playlist) - 1);
++    client = receive_request(test);
++    ok(client != INVALID_SOCKET, "Missing segment request.\n");
++    if (client == INVALID_SOCKET) return;
++    ok(!strncmp(test->request, "GET /audio.mp4 ", 15), "Unexpected segment request %s.\n", test->request);
++    send_response(client, LockResource(LoadResource(module, resource)), SizeofResource(module, resource));
++}
++
++static DWORD WINAPI server_thread(void *arg)
++{
++    static const char http_reply[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
++    static const char rtsp_reply[] = "RTSP/1.0 404 Not Found\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n";
++    struct network_test *test = arg;
++    SOCKET client;
++
++    if ((client = receive_request(test)) == INVALID_SOCKET) goto done;
+ 
+     /* Do not answer until BeginCreateObjectFromURL has returned. The timeout
+      * also lets a broken synchronous implementation finish instead of hanging. */
+     test->blocked_begin = WaitForSingleObject(test->reply, 2000) != WAIT_OBJECT_0;
++    if (test->master)
++    {
++        serve_playlist(test, client);
++        closesocket(test->listener);
++        test->listener = INVALID_SOCKET;
++        goto done;
++    }
+     if (test->rtsp) send(client, rtsp_reply, sizeof(rtsp_reply) - 1, 0);
+     else send(client, http_reply, sizeof(http_reply) - 1, 0);
+     shutdown(client, SD_BOTH);
+@@ -134,7 +200,7 @@ done:
+     return 0;
+ }
+ 
+-static void test_network_url(const WCHAR *scheme, const WCHAR *path, BOOL rtsp)
++static void test_url(const WCHAR *scheme, const WCHAR *path, BOOL rtsp, const char *master)
+ {
+     struct sockaddr_in address = {0};
+     struct network_test *test;
+@@ -149,6 +215,7 @@ static void test_network_url(const WCHAR *scheme, const WCHAR *path, BOOL rtsp)
+     test->IMFAsyncCallback_iface.lpVtbl = &callback_vtbl;
+     test->refcount = 1;
+     test->rtsp = rtsp;
++    test->master = master;
+     test->listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+     ok(test->listener != INVALID_SOCKET, "Failed to create socket, error %d.\n", WSAGetLastError());
+     if (test->listener == INVALID_SOCKET)
+@@ -217,6 +284,14 @@ done:
+     winetest_pop_context();
+ }
+ 
++static void test_network_url(const WCHAR *scheme, const WCHAR *path, BOOL rtsp)
++{
++    test_url(scheme, path, rtsp, NULL);
++}
++
++#define AUDIO_LOW "#EXT-X-STREAM-INF:BANDWIDTH=70000,CODECS=\"mp4a.40.2\"\n"
++#define AUDIO_HIGH "#EXT-X-STREAM-INF:BANDWIDTH=140000,CODECS=\"mp4a.40.2\"\n"
++
+ START_TEST(network)
+ {
+     WSADATA data;
+@@ -239,6 +314,10 @@ START_TEST(network)
+         test_network_url(L"rtspt", L"/live", TRUE);
+         test_network_url(L"RTSPT", L"/live", TRUE);
+         test_network_url(L"rtspu", L"/live", TRUE);
++        test_url(L"http", L"/unknown.m3u8", FALSE, "#EXTM3U\n" AUDIO_LOW "/audio.m3u8\n"
++                AUDIO_HIGH "unknown:///high.m3u8\n");
++        test_url(L"http", L"/file.m3u8", FALSE, "#EXTM3U\n" AUDIO_LOW "/audio.m3u8\n"
++                AUDIO_HIGH "file:///high.m3u8\n");
+     }
+     if (SUCCEEDED(hr)) MFShutdown();
+     if (!ret) WSACleanup();
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+index 0aaae5620a13e50566e05cce67f9dabd30b0decb..5551cae679c2c06cb3299f65fb8a0f1cb6ed5027 100644
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -1766,8 +1766,7 @@ static void hls_playlist_destroy( struct hls_playlist **playlist )
+ static BOOL hls_failure_is_final( struct demuxer *demuxer, int ret )
+ {
+     return ret == AVERROR_EXIT || ret == AVERROR(ENOMEM) || ret == AVERROR(EMFILE) || ret == AVERROR(ENFILE)
+-            || ret == AVERROR_OPTION_NOT_FOUND || ret == AVERROR(EINVAL) || ret == AVERROR_PROTOCOL_NOT_FOUND
+-            || demuxer_interrupt_callback( demuxer );
++            || ret == AVERROR_OPTION_NOT_FOUND || demuxer_interrupt_callback( demuxer );
+ }
+ 
+ /* The extra byte distinguishes an exact fit from a response above the cap. */

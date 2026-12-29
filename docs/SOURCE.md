@@ -1,37 +1,41 @@
 # Source and licensing
 
 This project is an additive patchset over GE-Proton, not an independent media
-backend. SE4-P20.1, the newest pre-release (tag `se4-p20.1`), is built on
+backend. SE4-P21, the newest pre-release (tag `se4-p21`), is built on
 GE-Proton11-19; SE3, the pre-release before it, on GE-Proton11-11. Upstream authors
 retain their copyrights and licenses. The root BSD-3-Clause license covers
 this repository's independently authored tooling where applicable; it does not
 relicense Wine, FFmpeg or third-party code. Patches modifying upstream files
 follow the licenses of those files.
 
-## SE4-P20.1: exact build inputs
+## SE4-P21: exact build inputs
 
-SE4-P20.1 is SE4-P20 with one more Wine patch, 0140. Its inputs are:
+SE4-P21 is SE4-P20.1 with one more Wine patch, 0141, and two
+more FFmpeg patches. SE4-P20.1 was SE4-P20 with one more Wine patch, 0140.
+SE4-P21's inputs are:
 
 - GE commit: `ba902ccae8f8a56cce149154490078c8f0b780be` (tag `GE-Proton11-19`).
 - GE root tree: `419ad7805473d6dcf8ff5ebb731697cf794e939b`.
 - Wine: `7f082c6bc0fefc57c20b6081f65046a22ee8441e`; wine-staging:
   `6cc805ea57132eeaf44764e9213823c9b8d0d300`.
 - FFmpeg: `9047fa1b084f76b1b4d065af2d743df1b40dfb56`, plus the four declared
-  security backports and eleven hash-pinned FFmpeg patches (secure RTSPS
+  security backports and thirteen hash-pinned FFmpeg patches (secure RTSPS
   redirects, HTTP seek, HTTP file size, HTTP chunked end, HLS early seek, HLS
   init codec config, MPEG video parser, AAC parser, waking blocking network
   waits, HTTP size and HLS playlist end, and HLS empty playlists, cookies and
-  a clean RTMP close). GE-Proton11-19's own build enables the crypto, RTMP and
+  a clean RTMP close; new in SE4-P21: RTMP reading on after a failed reply,
+  and HTTP no longer retrying a server name that doesn't exist). GE-Proton11-19's own build enables the crypto, RTMP and
   RTMPS protocols; the project's crypto build patch is not applied.
 - DXVK: GE-Proton11-19's own, commit `167f9de161a4f1b71a5e53f6202ac3d241952ae1`,
   checked against the stock release's files. There is no second DXVK.
-- Wine patch series: `patches/series-ge-proton11-19-se4-p20-release`, 76
-  entries (SE4-P20: 75).
+- Wine patch series: `patches/series-ge-proton11-19-se4-p21-release`, 77
+  entries (SE4-P20.1: 76, SE4-P20: 75).
 - Ordered Wine series/content SHA-256 (`pinned_ge_series_digest`):
-  `dc46c4b903cad483500881cd84ae6e167e99e296fc9e1613a45cf4c7d93f20ba`. It is
+  `b45156b4066be22609e7aa40f675fa0c4ee42c5891cb1156ab549565867d3026`. It is
   bound in `scripts/verify-preparation.sh`, not in the pin.
-- List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p20.tsv`.
-- Pin: `config/ge-proton11-19-se4-p20.env`; this selects the upstream launcher
+- List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p21.tsv`.
+- Pin: `config/ge-proton11-19-se4-p21.env` (SHA-256
+  `b9953fe48d641eab97fd23eec88cb01ee1ed3b56a0cd0f73734610b997024b4f`); this selects the upstream launcher
   and skips eight named GE patches, each by its sha256.
 - Complete GE root gitlinks: `release-manifests/GE-Proton11-19.manifest.tsv`
   (45 registered submodules).
@@ -53,28 +57,37 @@ Wine changes concern Media Foundation (media engine, media session, source
 reader, sources and sinks, the work queues), WineDMO, the MP3 decoder, the
 sound and picture decoders `msauddecmft`, `msmpeg2vdec` and `wmvdecod`, the
 Windows Media reader (`qasf`, `wmvcore`) and the sound device module
-(`mmdevapi`). Like SE4-P13, and unlike SE3, SE4-P20.1 has no WineWayland
-patch. FFmpeg remains the demux/decode backend. The SE4-P20.1 launcher matches
+(`mmdevapi`). Like SE4-P13, and unlike SE3, SE4-P21 has no WineWayland
+patch. FFmpeg remains the demux/decode backend. The SE4-P21 launcher matches
 upstream GE-Proton11-19 byte-for-byte (the pin binds the stock `proton` script
 by its sha256); `PROTON_XR_MODE` is not read.
 
-## SE4-P20.1: distribution materials
+## SE4-P21: distribution materials
 
-The pre-release `se4-p20.1` has ten files. The SHA-256 of files 1 to 9 is in
+The pre-release `se4-p21` has ten files. The SHA-256 of files 1 to 9 is in
 file 10.
 
 | # | File | What it is | Bytes |
 |---|---|---|---|
-| 1 | `proton-ge-11-19-rtsp-se4-p20.1.tar.gz` | The package (SHA-256 `1a11ec452ae5e18e51cd0e6f33f7a4033787cd307f5b849627712959a2cea46d`) | 599,478,865 |
-| 2 | `proton-ge-11-19-rtsp-se4-p20.1-source-x86_64.tar.zst` | The prepared source of GE-Proton and its submodules, with this project's patches applied and the build files | 1,440,035,701 |
-| 3 | `proton-ge-11-19-rtsp-se4-p20.1-build-inputs.tar.zst` | The 15 contrib inputs the build downloads, among them the sources of Wine-Mono, espeak-ng, Sonic, xrandr and unzip | 466,106,305 |
+| 1 | `proton-ge-11-19-rtsp-se4-p21.tar.gz` | The package (SHA-256 `ff242f6018a073c2902e154182e8a27f3564fe775b957f8d01ceb4f0164420bb`) | 599,462,959 |
+| 2 | `proton-ge-11-19-rtsp-se4-p21-source-x86_64.tar.zst` | The prepared source of GE-Proton and its submodules, with this project's patches applied and the build files | 1,439,794,043 |
+| 3 | `proton-ge-11-19-rtsp-se4-p21-build-inputs.tar.zst` | The 15 contrib inputs the build downloads, among them the sources of Wine-Mono, espeak-ng, Sonic, xrandr and unzip | 466,106,305 |
 | 4 | `wine-gecko-2.47.4-src.tar.xz` | Source of the bundled Wine-Gecko 2.47.4 | 197,407,844 |
 | 5 | `onnxruntime-1.14.1-source.tar.gz` | Source of the bundled ONNX Runtime 1.14.1 | 199,524,576 |
 | 6 | `xalia-0.5.1-source.tar.gz` | Source of the bundled Xalia 0.5.1, without its SDL binding | 192,472 |
 | 7 | `zenity-rs-0.3.1-source.tar.gz` | Source of the bundled zenity-rs 0.3.1, without the Rust libraries it uses | 156,567 |
 | 8 | `SUBMODULES.tsv` | Path and commit of every submodule; file 2 has no Git data | 6,566 |
 | 9 | `UPSTREAM-SOURCES.tsv` | Origin, version, size and SHA-256 of files 4 to 7 | 1,418 |
-| 10 | `SHA256SUMS` | SHA-256 of files 1 to 9 | 891 |
+| 10 | `SHA256SUMS` | SHA-256 of files 1 to 9 | 885 |
+
+File 2 leaves out Wine's `autom4te.cache` folder, a cache that Autoconf writes
+again by itself; SE4-P20.1's source archive still had it. One file in that
+folder holds the path of the Autoconf that ran, so it differs from computer to
+computer, and the line `Wine patched source-state SHA-256` in the package's
+`RTSP-GE-BUILD.txt` comes out different on another computer, even with the
+same source. For this release, of the 11,293 files of the Wine source, only
+that one differs between the computer that built the package and the one that
+packed file 2, and only in that path.
 
 New versions since SE3: Xalia 0.5.1 (SE3: 0.5.0) and zenity-rs 0.3.1 (SE3:
 0.3.0), so SE3's two archives of them don't fit. Wine-Gecko and ONNX Runtime

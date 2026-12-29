@@ -13,10 +13,10 @@
         gnused gnugrep diffutils nix
       ];
       builder = pkgs.writeShellApplication {
-        name = "build-proton-ge-rtsp-se4-p20";
+        name = "build-proton-ge-rtsp-se4-p21";
         runtimeInputs = buildTools;
         text = ''
-          exec bash ${self}/scripts/build-se4-p20.sh "$@"
+          exec bash ${self}/scripts/build-se4-p21.sh "$@"
         '';
       };
     in {
@@ -27,24 +27,24 @@
       };
       apps.${system}.build-from-source = {
         type = "app";
-        program = "${builder}/bin/build-proton-ge-rtsp-se4-p20";
+        program = "${builder}/bin/build-proton-ge-rtsp-se4-p21";
       };
       devShells.${system}.default = pkgs.mkShell { packages = buildTools; };
       nixosModules.default = { config, lib, pkgs, ... }:
         let cfg = config.programs.proton-ge-rtsp;
         in {
           options.programs.proton-ge-rtsp = {
-            enable = lib.mkEnableOption "the experimental SE4-P20.1 Steam compatibility tool";
+            enable = lib.mkEnableOption "the experimental SE4-P21 Steam compatibility tool";
             package = lib.mkOption {
               type = lib.types.package;
               default = pkgs.callPackage ./nix/prebuilt.nix { };
-              description = "Prebuilt SE4-P20.1, or a package wrapping your verified local build.";
+              description = "Prebuilt SE4-P21, or a package wrapping your verified local build.";
             };
           };
           config = lib.mkIf cfg.enable {
             assertions = [{
               assertion = pkgs.stdenv.hostPlatform.system == system;
-              message = "SE4-P20.1 currently supports x86_64-linux only.";
+              message = "SE4-P21 currently supports x86_64-linux only.";
             }];
             programs.steam.enable = true;
             programs.steam.extraCompatPackages = [ cfg.package ];

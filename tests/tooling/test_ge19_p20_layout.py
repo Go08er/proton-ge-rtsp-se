@@ -366,7 +366,7 @@ class Anchors(unittest.TestCase):
                                    'wine-files': hashlib.sha256(WINE_FILES.read_bytes()).hexdigest()})
         self.assertEqual(text.count('# P20-1119-FINALIZE:'), 3)
         self.assertEqual(re.findall(r'^  (ge-proton[0-9a-z-]+)\)$', text, re.M),
-                         ['ge-proton11-16-se4-p19', 'ge-proton11-18-se4-p20', ID])
+                         ['ge-proton11-16-se4-p19', 'ge-proton11-18-se4-p20', ID, 'ge-proton11-19-se4-p21'])
 
 
 if __name__ == '__main__':

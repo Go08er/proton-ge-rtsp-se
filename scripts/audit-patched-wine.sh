@@ -120,8 +120,9 @@ AUTOPLAY_DEFERRED=0
 STARVED_READ_SERIES=0
 FINITE_INPUT_SERIES=0
 CLOSE_DELIMITED_SERIES=0
-# The SE4-P20 release series for GE-Proton11-19: its finished files are compared exactly with a list of paths and SHA-256 values.
-# For this series alone, that comparison takes the place of eight source checks which look for the wording of older code:
+# The SE4-P20 release series for GE-Proton11-19 and SE4-P21's, which has the same patches and one more: the finished files are
+# compared exactly with the series' own list of paths and SHA-256 values.
+# For these series alone, that comparison takes the place of eight source checks which look for the wording of older code:
 #   1-3. the source parts of test_frame_tick.py, test_recovery_seek.py and test_seek_failure.py (their models still run)
 #   4.   the inline check of the asynchronous HTTP open and VOD seek repairs
 #   5.   tests/progressive-http-vod/audit.py
@@ -130,7 +131,7 @@ CLOSE_DELIMITED_SERIES=0
 # Their facts then say file_list. With the flag off every check runs exactly as before.
 WINE_FILE_LIST=0
 WINE_FILE_LIST_FILE="$ROOT_DIR/config/wine-files-ge-proton11-19-se4-p20.tsv"
-# The same series stops the session at a seek to the end. SetAutoPlay's two rechecks then also ask whether such a seek has ended
+# The same two series stop the session at a seek to the end. SetAutoPlay's two rechecks then also ask whether such a seek has ended
 # the run since (ended_runs), and handle_ended()'s loop guard moves, unchanged, into media_engine_loops(). A3.8's audit and the loop
 # guard check take these forms. Derived from the series and checked against the tree, as 0046's switch is.
 SEEK_END_FORMS=0
@@ -147,6 +148,9 @@ if [[ "$SERIES_SPECIFIC" == 1 ]]; then
     --wine-tree "$WINE_TREE" --series "$PATCH_SERIES" --patch-root "$ROOT_DIR/patches"
   if grep -q '^ge-proton11-19-se4-p20/' "$PATCH_SERIES"; then
     WINE_FILE_LIST=1
+    if grep -q '^ge-proton11-19-se4-p21/' "$PATCH_SERIES"; then
+      WINE_FILE_LIST_FILE="$ROOT_DIR/config/wine-files-ge-proton11-19-se4-p21.tsv"
+    fi
     python3 "$ROOT_DIR/scripts/check-wine-file-list.py" --wine-tree "$WINE_TREE" --series "$PATCH_SERIES" \
       --patch-root "$ROOT_DIR/patches" --list "$WINE_FILE_LIST_FILE" \
       || fail "the prepared Wine files differ from the exact list of this series"

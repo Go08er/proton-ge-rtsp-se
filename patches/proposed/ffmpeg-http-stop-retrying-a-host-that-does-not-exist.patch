@@ -1,0 +1,174 @@
+From: Go08er <149829787+Go08er@users.noreply.github.com>
+Subject: [PATCH] avformat: stop retrying an HTTP open when the host doesn't exist
+
+A missing host looked like any other I/O error. Opening a movie or
+playlist could spend four seconds retrying the same failed lookup.
+
+Keep the lookup result through the nested opens until HTTP can decide
+whether to retry. Callers still get EIO. Temporary lookup failures and
+reconnects during playback keep their retries. So does "no address":
+glibc also reports it if the name server failed only one of the two
+questions, for IPv4 and for IPv6.
+
+This is not an upstream FFmpeg commit.
+---
+diff --git a/libavformat/avio.c b/libavformat/avio.c
+index a63b327bf60559e141d1c31c3194782688479985..b30759873f8bec70063462cf39f1f02b8b05e366 100644
+--- a/libavformat/avio.c
++++ b/libavformat/avio.c
+@@ -405,6 +405,9 @@ int ffurl_open_whitelist(URLContext **puc, const char *filename, int flags,
+ 
+     if (!ret)
+         return 0;
++    /* Only an enclosing protocol still opening needs the reason. Keep EIO for callers and reconnects. */
++    if (ret == FFERROR_NONAME && (!parent || parent->is_connected))
++        ret = AVERROR(EIO);
+ fail:
+     ffurl_closep(puc);
+     return ret;
+@@ -678,7 +681,7 @@ int avio_check(const char *url, int flags)
+     }
+ 
+     ffurl_close(h);
+-    return ret;
++    return ret == FFERROR_NONAME ? AVERROR(EIO) : ret;
+ }
+ 
+ int ffurl_move(const char *url_src, const char *url_dst)
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 79f6c238cd3aef795e1b8b3671487eed6c3cfae5..a5217b45ddd078e3c99ce919c673c3b54c73e8b5 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -448,7 +448,7 @@ redo:
+     off = s->off;
+     ret = http_open_cnx_internal(h, options);
+     if (ret < 0) {
+-        if (!http_should_reconnect(s, ret) ||
++        if (ret == FFERROR_NONAME || !http_should_reconnect(s, ret) ||
+             reconnect_delay > s->reconnect_delay_max ||
+             (s->reconnect_max_retries >= 0 && conn_attempts > s->reconnect_max_retries) ||
+             reconnect_delay_total > s->reconnect_delay_total_max)
+@@ -530,7 +530,7 @@ fail:
+     if (s->hd)
+         ffurl_closep(&s->hd);
+     if (ret < 0)
+-        return ret;
++        return ret == FFERROR_NONAME ? AVERROR(EIO) : ret;
+     return ff_http_averror(s->http_code, AVERROR(EIO));
+ }
+ 
+diff --git a/libavformat/tcp.c b/libavformat/tcp.c
+index ce9f69a50bed483324b0810f17185f2edaba2017..d9f06b88b0be84577a3dd5556f4c4c8002ec6234 100644
+--- a/libavformat/tcp.c
++++ b/libavformat/tcp.c
+@@ -188,6 +188,9 @@ static int tcp_open(URLContext *h, const char *uri, int flags)
+         av_log(h, AV_LOG_ERROR,
+                "Failed to resolve hostname %s: %s\n",
+                hostname, gai_strerror(ret));
++        /* Not EAI_NODATA: glibc also gives that if only one of its two questions failed. */
++        if (ret == EAI_NONAME)
++            return FFERROR_NONAME;
+         return AVERROR(EIO);
+     }
+ 
+diff --git a/libavformat/tests/noproxy.c b/libavformat/tests/noproxy.c
+index 782356c6cd9f9bf5cdd639f49352d33bb1f405a5..8ae98a75ca6ce461c7beed8206afa33a46489d02 100644
+--- a/libavformat/tests/noproxy.c
++++ b/libavformat/tests/noproxy.c
+@@ -18,8 +18,51 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "config_components.h"
+ #include "libavformat/network.h"
+ 
++#if CONFIG_HTTP_PROTOCOL
++static int lookup_error, lookups;
++
++static int mock_getaddrinfo(const char *host, const char *port,
++                            const struct addrinfo *hints, struct addrinfo **res)
++{
++    *res = NULL;
++    lookups++;
++    return lookup_error;
++}
++
++/* As in fifo_muxer.c, supply the protocol from the test instead of the static library. */
++#undef getaddrinfo
++#define getaddrinfo mock_getaddrinfo
++#include "libavformat/tcp.c"
++#undef getaddrinfo
++
++static void test_lookup(const char *url, int error, int expected)
++{
++    AVIOContext *io = NULL;
++    AVDictionary *opts = NULL;
++    int ret;
++
++    lookup_error = error;
++    lookups = 0;
++    av_dict_set(&opts, "http_proxy", "", 0);
++    av_dict_set(&opts, "reconnect_on_network_error", "1", 0);
++    av_dict_set(&opts, "reconnect_max_retries", "1", 0);
++    ret = avio_open2(&io, url, AVIO_FLAG_READ, NULL, &opts);
++    av_dict_free(&opts);
++    avio_closep(&io);
++    if (ret != AVERROR(EIO) || lookups != expected) {
++        fprintf(stderr, "%s: lookup error %d gave %d after %d attempts, expected EIO after %d\n",
++                url, error, ret, lookups, expected);
++        exit(1);
++    }
++}
++#endif
++
+ static void test(const char *pattern, const char *host)
+ {
+     int res = ff_http_match_no_proxy(pattern, host);
+@@ -39,5 +82,18 @@ int main(void)
+     test("example.com, *.domain.com", "domain.com");
+     test("example.com, .domain.com", "domain.com");
+     test("*", "domain.com");
++#if CONFIG_HTTP_PROTOCOL
++    av_log_set_level(AV_LOG_QUIET);
++    test_lookup("http://missing.invalid/live.m3u8", EAI_NONAME, 1);
++    test_lookup("http://missing.invalid/movie.mp4", EAI_NODATA, 2);
++    test_lookup("http://missing.invalid/movie.mp4", EAI_AGAIN, 2);
++    test_lookup("http://missing.invalid/movie.mp4", EAI_FAIL, 2);
++#if CONFIG_HTTPS_PROTOCOL
++    test_lookup("https://missing.invalid/live.m3u8", EAI_NONAME, 1);
++#endif
++    test_lookup("tcp://missing.invalid:80", EAI_NONAME, 1);
++    if (avio_check("tcp://missing.invalid:80", AVIO_FLAG_READ) != AVERROR(EIO))
++        return 1;
++#endif
+     return 0;
+ }
+diff --git a/libavformat/tls_mbedtls.c b/libavformat/tls_mbedtls.c
+index d2480ef25b0294efa4bcead81eaacf7ebba3a3af..d67b84ec75cec06166a65ec9c2d1db45a0c5a4aa 100644
+--- a/libavformat/tls_mbedtls.c
++++ b/libavformat/tls_mbedtls.c
+@@ -687,7 +687,7 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+ 
+ fail:
+     tls_close(h);
+-    return AVERROR(EIO);
++    return ret == FFERROR_NONAME ? ret : AVERROR(EIO);
+ }
+ 
+ static int dtls_open(URLContext *h, const char *uri, int flags, AVDictionary **options)
+diff --git a/libavformat/url.h b/libavformat/url.h
+index fe0d53807ed425157d618cc06cd41a28c8c7bd6f..c81a84a70ac449f210b7c726b8de61b204e50fcd 100644
+--- a/libavformat/url.h
++++ b/libavformat/url.h
+@@ -32,6 +32,8 @@
+ #define URL_PROTOCOL_FLAG_NESTED_SCHEME 1 /*< The protocol name can be the first part of a nested protocol scheme */
+ #define URL_PROTOCOL_FLAG_NETWORK       2 /*< The protocol uses network */
+ 
++#define FFERROR_NONAME FFERRTAG('N','A','M','E') /* Missing address during a nested open. */
++
+ typedef struct URLContext {
+     const AVClass *av_class;    /**< information for av_log(). Set by url_open(). */
+     const struct URLProtocol *prot;

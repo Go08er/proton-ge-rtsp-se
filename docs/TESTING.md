@@ -6,6 +6,97 @@ video and continuous audio; a loaded poster frame is not a playback pass.
 For seeking, check forward/backward movement and sustained playback afterward.
 For a live stream without a clock, say that rather than inventing timing data.
 
+## Testing of SE4-P21
+
+SE4-P21 is SE4-P20.1 with three repairs (see "For people who have SE4-P20.1"
+in [DEVELOPMENT.md](DEVELOPMENT.md)). It has no MP3 repair: films with MP3
+sound at 24 kHz or less stay almost silent, and after a skip their picture can stand
+still, as in SE4-P20.1 and GE-Proton11-19 (measured on 29 December; see "Known issues"
+there). The tests so far:
+
+- **40 films in Wine, on SE4-P21's libraries,** on a laptop, without a
+  window, sound or graphics card, each in 64 and in 32 bit, directly against
+  SE4-P20.1. It is the first time that the 32-bit libraries were run through
+  all of these films.
+  - Alike: 34 of 40 in 64 bit, 33 of 40 in 32 bit. None is worse.
+  - Two films now play that failed before. In both, the player may not open
+    the best quality's address (once an unknown kind of address, once a
+    `file:` address), so a lower quality plays.
+  - One film in which every address is of that kind still fails, now with
+    another error code.
+  - The others differ by one block of sound or one picture, or vary just as
+    much from run to run on SE4-P20.1.
+  - None of the 40 is one of the MP3 films at 22 or 24 kHz.
+- **Wine's own test, 64 and 32 bit:** `mfplat` `network`, 169 checks, no
+  failure. SE4-P20.1 fails it.
+- **Server names that don't exist:** 18 of 18 cases right in the FFmpeg
+  library: the error comes at once instead of after 4.0 s.
+- **RTMP, a connection that breaks while our side answers the server:** on
+  the virtual machine, with the package's own FFmpeg library, 36 of 36
+  variants, with and without TLS, got all 176 pictures and the right ending.
+  SE4-P20.1 gets 160. In the player: not tried by itself. The RTMP set of
+  the finished package (below) has a connection that simply breaks.
+- **Stop, then Play:** not worse than SE4-P20.1 in four cases.
+- **The finished package on the virtual machine:** on 29 December, seven sets
+  of tests on the final archive, all passed, with no crash and no hang. The
+  virtual machine has no graphics card.
+  - First starts: 0 bad starts of 416. An old build, kept as a control, had
+    107 of 416, so the test does see the fault.
+  - 54 of 54 runs with local files, 98 of 98 with short films, 40 of 40 with
+    HLS, 54 of 54 with HTTP servers and 11 of 11 timing readings.
+  - RTMP: two single runs were 0.004 s and 0.012 s over their limits. With a
+    5 s gap in the stream, the end came 0.449 s later than on stock
+    GE-Proton11-19 (limit 0.445 s); with a gap from the start, the picture
+    came back 0.272 s later (limit 0.260 s). The set is judged by the middle
+    value (median) of the repeated runs, SE4-P21 against stock GE-Proton11-19,
+    and all middle values were within their limits. In a
+    connection that simply breaks, SE4-P21 left out the last 0.213 s of the
+    film, stock GE-Proton11-19 3.679 s. SE4-P20.1 wasn't in that comparison.
+    The loss grows with the number of processor cores (see "Streams that
+    break off, in the player" below).
+  - In the runs where skips are counted, 84 of 84 skips were done, and all 80
+    bursts of four quick skips ended at the last target.
+- **Twitch live:** on 29 December, one run of 6 min 43 s on one public
+  channel at 720p and 60 pictures per second, with the finished package and a
+  test program (not VRChat) on a virtual machine without a graphics card. The
+  first picture came 0.02 s after Play. One break of about 3 minutes with six
+  advertisements played. There was no error, no hang and no pause of 0.5 s or
+  more, and the sound had no gap. The longest time between two pictures was
+  0.22 s: once at the end of each of the six advertisements, where the
+  stream's own clock goes back by about 0.17 s. When the advertisements began,
+  the time the player shows jumped forward by 72,398 s (about 20 hours) and
+  stayed there; picture and sound went on together. This is the known fault
+  of the time shown (see the end of "Testing of SE4-P20.1"). SE4-P20.1 has it
+  too; in its live run the jump came at the end of the advertisement.
+- **Streams that break off, in the player:** on 29 December, in 64 bit, on a
+  laptop, with 14 cores given to the player, a film of 25 pictures a second,
+  and the connection reset after about 11 s of film (TS: 12.5 s). Lost
+  picture / lost sound in seconds:
+
+  | | SE4-P21 (finished package) | SE4-P20.1 | GE-Proton11-19 |
+  |---|---|---|---|
+  | RTMP, line as fast as the film, 2 runs | 0.60 to 0.64 / 0.54 to 0.63 | 0.64 / 0.62 to 0.63 | 0.08 / 0 |
+  | RTMP, most of it had arrived early, 2 runs | 0.64 / 0.62 to 0.63 | 0.64 / 0.62 | 0.08 / 0 |
+  | MP4 over HTTP, 1 run (SE4-P20.1 and GE 3) | 0.62 / 0.02 | 0.62 / 0.02 | 0.10 / 0.02 |
+  | TS over HTTP, 1 run (SE4-P20.1 and GE 2) | 0.64 / 0 | 0.64 / 0 | 0.08 / 0 |
+  | RTMP, line as fast as the film, 2 cores, 1 run | 0.16 / 0.15 | 0.12 / 0.06 | not run |
+  | RTSP, line as fast as the film, 1 run | 2.64 / 2.70 | 2.64 / 2.70 | 0 / 0 |
+
+  - SE4-P21 is not worse than SE4-P20.1. GE-Proton11-19 loses less, but
+    reports a normal end where our builds report an error.
+  - The H.264 decoder uses one thread per core (at most 16 in 64 bit, 4 in
+    32 bit), and each thread holds one picture back; those pictures are
+    thrown away when the stream breaks off. On 16 cores the loss is probably
+    about 0.7 s, and about half as long at 50 or 60 pictures a second; both
+    are calculated, not measured. 32 bit loses less: 0.22 s on an MP4 film,
+    on a later test build with the same decoder.
+  - SE4-P20.1's notes gave about 0.17 s more than GE-Proton11-19 for RTMP,
+    probably from runs with fewer threads. That was too small.
+
+Skips, advertisements, live starts and everything else in HLS use the same
+FFmpeg HLS file as SE4-P20.1, byte for byte, so the results below still apply
+to them.
+
 ## Testing of SE4-P20.1
 
 SE4-P20.1 is SE4-P20 with one repair for HLS streams that are still being
@@ -275,7 +366,7 @@ audio, endpoint synchronization, DXGI, remote-service or headset results.
 Use normal logging off unless investigating a problem. The existing bounded
 channel may be enabled with `WINEDEBUG="-all,+rtspdrain"`; do not add
 `trace+process`, `trace+mfplat` or `trace+dmo`. This channel belongs to SE3: none of
-the patches in SE4-P20.1's series contains it. For SE4-P20.1, see "Diagnostics"
+the patches in SE4-P21's series contains it. For SE4-P21, see "Diagnostics"
 in [DEVELOPMENT.md](DEVELOPMENT.md). Diagnostics are not a playback
 oracle and have per-source budgets. Never share a raw Proton log without
 review: other output can expose private data even when a diagnostic is bounded.

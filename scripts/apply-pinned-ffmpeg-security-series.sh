@@ -230,7 +230,7 @@ if [[ -n "${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" ]]; then
     "$PIN_FFMPEG_EXPORTS_PATCH_SHA256" "$PIN_FFMPEG_EXPORTS_BLOBS" >>"$audit_tmp"
 fi
 
-# The HLS and RTMP companion applies last (its hls.c preimage is the exports postimage), so its blobs are the final ones.
+# The HLS and RTMP companion applies after the exports one (its hls.c preimage is the exports postimage).
 if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
   hls_rtmp_patch="$(pinned_ge_ffmpeg_hls_rtmp_patch)"
   pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$hls_rtmp_patch"
@@ -243,6 +243,20 @@ if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" ]]; then
   printf 'hls_rtmp_patch_sha256\t%s\nhls_rtmp_blobs\t%s\n' \
     "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" "$PIN_FFMPEG_HLS_RTMP_BLOBS" >>"$audit_tmp"
 fi
+
+# SE4-P21: the late companions apply last, in the order of pinned_ge_ffmpeg_late_companions. An earlier pin has none.
+while IFS=$'\t' read -r late_key late_name late_label late_file; do
+  late_sha="PIN_FFMPEG_${late_key}_PATCH_SHA256" late_blobs="PIN_FFMPEG_${late_key}_BLOBS"
+  late_patch="$(pinned_ge_ffmpeg_late_patch "$late_key")"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --check --whitespace=error-all -- "$late_patch"
+  pinned_ge_git -C "$SOURCE_DIR/ffmpeg" apply --whitespace=error-all -- "$late_patch"
+  while IFS=$'\t' read -r late_path late_blob; do
+    [[ "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" hash-object --no-filters -- "$late_path")" == "$late_blob" ]] \
+      || pinned_ge_fail "FFmpeg $late_label companion postimage of $late_path differs from the pin"
+    expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$late_path" | LC_ALL=C sort -u)"
+  done < <(pinned_ge_ffmpeg_companion_blob_entries "$late_blobs")
+  printf '%s_patch_sha256\t%s\n%s_blobs\t%s\n' "$late_name" "${!late_sha}" "$late_name" "${!late_blobs}" >>"$audit_tmp"
+done < <(pinned_ge_ffmpeg_late_companions)
 
 pinned_ge_git -C "$SOURCE_DIR/ffmpeg" diff --check
 [[ -z "$(pinned_ge_git -C "$SOURCE_DIR/ffmpeg" \

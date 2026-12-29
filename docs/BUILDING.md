@@ -1,24 +1,24 @@
 # Build from source
 
-This page has two parts: how to build **SE4-P20.1**, the newest pre-release
-(GE-Proton11-19 base, tag `se4-p20.1`), and how to build **SE3**, the
-pre-release before it. SE4-P20.1 is SE4-P20 with one repair. It is built with
-`scripts/build-se4-p20.sh`, also through `nix run .#build-from-source`; SE3 is
-built from the `se3` tag. What SE4-P20.1 contains is in
+This page has two parts: how to build **SE4-P21**, the newest pre-release
+(GE-Proton11-19 base, tag `se4-p21`), and how to build **SE3**. SE4-P21 is
+SE4-P20.1 with three repairs. It is built with
+`scripts/build-se4-p21.sh`, also through `nix run .#build-from-source`; SE3 is
+built from the `se3` tag. What SE4-P21 contains is in
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
-## Build SE4-P20.1 (main)
+## Build SE4-P21 (main)
 
 | What | Name |
 |---|---|
-| Pin | `config/ge-proton11-19-se4-p20.env` |
-| Wine patch series | `patches/series-ge-proton11-19-se4-p20-release` (76 patches) |
-| List of the finished Wine files | `config/wine-files-ge-proton11-19-se4-p20.tsv` |
-| Build name | `proton-ge-11-19-rtsp-se4-p20.1` |
+| Pin | `config/ge-proton11-19-se4-p21.env` |
+| Wine patch series | `patches/series-ge-proton11-19-se4-p21-release` (77 patches) |
+| List of the finished Wine files | `config/wine-files-ge-proton11-19-se4-p21.tsv` |
+| Build name | `proton-ge-11-19-rtsp-se4-p21` |
 | GE source | tag `GE-Proton11-19`, commit `ba902ccae8f8a56cce149154490078c8f0b780be` |
 | SDK image | `registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64`, ID `01f74089b0ff…` in the pin |
 
-One script, `scripts/build-se4-p20.sh`, does the whole build in a new work
+One script, `scripts/build-se4-p21.sh`, does the whole build in a new work
 directory. `nix run .#build-from-source -- --work-dir …` runs the same script
 with Nix's host tools. It installs nothing into Steam and never deletes a directory.
 
@@ -105,8 +105,8 @@ Run all later commands from this directory.
 ### The one command
 
 ```sh
-work=/srv/proton-build/se4-p20     # must not exist yet
-scripts/build-se4-p20.sh --work-dir "$work"
+work=/srv/proton-build/se4-p21     # must not exist yet
+scripts/build-se4-p21.sh --work-dir "$work"
 ```
 
 It does three steps. If a step fails, nothing after it runs.
@@ -115,12 +115,12 @@ It does three steps. If a step fails, nothing after it runs.
 |---|---|---|
 | 1. Prepare | yes | `project` (its own copy of this checkout), `sdk-cache` (the SDK image is fetched first, so a Podman that does not work shows at once), `upstream-seed`, `source`, `contrib-cache`, `state`, at the end `prepared.tsv` |
 | 2. Receipt | no | `receipt/`: GE's configure steps, then a fresh configure and compile check of Wine |
-| 3. Build | no | `build/proton-ge-11-19-rtsp-se4-p20.1` and its archive |
+| 3. Build | no | `build/proton-ge-11-19-rtsp-se4-p21` and its archive |
 
 After it has copied the checkout, the script runs the copy in
 `$work/project`, not the scripts in your checkout. A later call checks that
 the two still match. The logs of steps 2 and 3 are in
-`$work/project/logs/ge-proton11-19-se4-p20/`.
+`$work/project/logs/ge-proton11-19-se4-p21/`.
 
 Options:
 
@@ -139,13 +139,13 @@ Options:
 The last two lines of a good run are, with your path:
 
 ```text
-Verified local build: $work/build/proton-ge-11-19-rtsp-se4-p20.1.tar.gz
+Verified local build: $work/build/proton-ge-11-19-rtsp-se4-p21.tar.gz
 Nothing installed into Steam.
 ```
 
-`$work/build` then holds the folder `proton-ge-11-19-rtsp-se4-p20.1`, the
-archive `proton-ge-11-19-rtsp-se4-p20.1.tar.gz`,
-`proton-ge-11-19-rtsp-se4-p20.1.sha512sum` and `SHA256SUMS`. The build has
+`$work/build` then holds the folder `proton-ge-11-19-rtsp-se4-p21`, the
+archive `proton-ge-11-19-rtsp-se4-p21.tar.gz`,
+`proton-ge-11-19-rtsp-se4-p21.sha512sum` and `SHA256SUMS`. The build has
 already checked the folder against the pin and the state directory.
 
 **These lines are expected output, not errors:**
@@ -164,15 +164,15 @@ Check the folder again after you copy or move it, before its first start.
 Proton adds files to it when it starts, and then the check fails.
 
 ```sh
-scripts/check-package-identity.py "$work/build/proton-ge-11-19-rtsp-se4-p20.1" \
-  --pin config/ge-proton11-19-se4-p20.env --state "$work/state" \
+scripts/check-package-identity.py "$work/build/proton-ge-11-19-rtsp-se4-p21" \
+  --pin config/ge-proton11-19-se4-p21.env --state "$work/state" \
   --forbid "$work/forbid.txt"
 ```
 
 How to make `forbid.txt` is shown below.
 
 A good check ends with
-`Package is proton-ge-11-19-rtsp-se4-p20.1: N files and links as the build recorded them`.
+`Package is proton-ge-11-19-rtsp-se4-p21: N files and links as the build recorded them`.
 It compares the names, the source commit, the patch series, the prepared
 sources and the hash of every file with the pin, with the package's own
 `RTSP-GE-FILES.tsv` and with the state directory. It only reads.
@@ -245,15 +245,15 @@ found.
 
 ### The same steps one by one
 
-These are the commands that `build-se4-p20.sh` runs, in the same order. Only
+These are the commands that `build-se4-p21.sh` runs, in the same order. Only
 the first check of the checkout is extra. Run them from the checkout, with a
 new `$work`, one at a time, and stop at the first error. A pasted block goes
 on after a failure, and later scripts don't check every earlier result.
 
 ```sh
-work=/srv/proton-build/se4-p20     # must not exist yet
-pin=config/ge-proton11-19-se4-p20.env
-series=patches/series-ge-proton11-19-se4-p20-release
+work=/srv/proton-build/se4-p21     # must not exist yet
+pin=config/ge-proton11-19-se4-p21.env
+series=patches/series-ge-proton11-19-se4-p21-release
 export GIT_NO_LAZY_FETCH=1
 
 # Extra: check the checkout itself (about 4 minutes).
@@ -325,7 +325,7 @@ Notes on these steps:
   package has.
 - The build runs offline with the SDK image that the pin names, so
   `$work/sdk-cache` must already hold it.
-- Done by hand, the logs are in `logs/ge-proton11-19-se4-p20/` of your
+- Done by hand, the logs are in `logs/ge-proton11-19-se4-p21/` of your
   checkout. The build's last lines are `Verified game-test directory: …`,
   `Redistributable archive: …` and
   `No Steam installation or publication occurred.`
@@ -400,7 +400,7 @@ On NixOS, enable rootless Podman in your normal system configuration first
 Have substantial free space for source, SDK cache and intermediate objects
 (allow at least 80 GB beyond your normal free-space reserve).
 
-On `main`, `nix run .#build-from-source` builds SE4-P20.1. For SE3, use a
+On `main`, `nix run .#build-from-source` builds SE4-P21. For SE3, use a
 checkout of the `se3` tag, and a NEW directory outside the checkout:
 
 ```sh
@@ -440,7 +440,7 @@ Inputs already correct are retained. Never resume from an unrelated candidate's
 state or prepared tree. The automated command refuses an existing work
 directory; the lower-level scripts from the `se3` tag require explicit
 config/source/state/build paths for any deliberate recovery. On `main`, the
-shared scripts in `scripts/` accept only SE4-P20.1's pin. The older ones are
+shared scripts in `scripts/` accept SE4-P21's and SE4-P20.1's pins. The older ones are
 kept in `compat/before-se4-p20/`, and `scripts/build-se3.sh` uses them; with
 them, SE3's preparation checks pass. No full build of SE3 was run from this
 checkout. The build name and pin are immutable.

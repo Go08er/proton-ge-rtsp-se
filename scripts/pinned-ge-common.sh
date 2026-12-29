@@ -225,6 +225,8 @@ pinned_ge_load_config() {
     PIN_FFMPEG_WAKE_FD_PATCH_SHA256 PIN_FFMPEG_WAKE_FD_BLOBS
     PIN_FFMPEG_EXPORTS_PATCH_SHA256 PIN_FFMPEG_EXPORTS_BLOBS
     PIN_FFMPEG_HLS_RTMP_PATCH_SHA256 PIN_FFMPEG_HLS_RTMP_BLOBS
+    PIN_FFMPEG_RTMP_REPLY_PATCH_SHA256 PIN_FFMPEG_RTMP_REPLY_BLOBS
+    PIN_FFMPEG_HOST_LOOKUP_PATCH_SHA256 PIN_FFMPEG_HOST_LOOKUP_BLOBS
     PIN_GE_SKIP_PATCHES
     PIN_GE_PROTONFIXES_PATCH_POINT PIN_PIPER_BUILD_LAYOUT
     PIN_GE_FINAL_WINE_DIFF_CHECK_SHA256)
@@ -576,7 +578,7 @@ pinned_ge_load_config() {
     pinned_ge_ffmpeg_exports_blob_entries >/dev/null || return 1
   fi
   if [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}${PIN_FFMPEG_HLS_RTMP_BLOBS:-}" ]]; then
-    # The HLS and RTMP companion applies last: its hls.c preimage is the exports companion's postimage.
+    # The HLS and RTMP companion applies after the exports one: its hls.c preimage is that companion's postimage.
     [[ "$PIN_SCHEMA_VERSION" == 5 \
         && "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" =~ ^[0-9a-f]{64}$ \
         && -n "${PIN_FFMPEG_HLS_RTMP_BLOBS:-}" \
@@ -584,6 +586,17 @@ pinned_ge_load_config() {
       || pinned_ge_fail "FFmpeg HLS and RTMP companion requires its patch digest, its postimage blobs and the exports companion in schema 5" || return 1
     pinned_ge_ffmpeg_hls_rtmp_blob_entries >/dev/null || return 1
   fi
+  # SE4-P21: each late companion requires its patch digest, its postimage blobs and the companion applied before it.
+  local late_key late_name late_label late_file late_sha late_blobs late_before=PIN_FFMPEG_HLS_RTMP_PATCH_SHA256
+  while IFS=$'\t' read -r late_key late_name late_label late_file; do
+    late_sha="PIN_FFMPEG_${late_key}_PATCH_SHA256" late_blobs="PIN_FFMPEG_${late_key}_BLOBS"
+    if [[ -n "${!late_sha:-}${!late_blobs:-}" ]]; then
+      [[ "$PIN_SCHEMA_VERSION" == 5 && "${!late_sha:-}" =~ ^[0-9a-f]{64}$ && -n "${!late_blobs:-}" && -n "${!late_before:-}" ]] \
+        || pinned_ge_fail "FFmpeg $late_label companion requires its patch digest, its postimage blobs and $late_before in schema 5" || return 1
+      pinned_ge_ffmpeg_companion_blob_entries "$late_blobs" >/dev/null || return 1
+    fi
+    late_before="$late_sha"
+  done < <(pinned_ge_ffmpeg_late_companions all)
   if [[ -n "${PIN_GE_SKIP_PATCHES:-}" ]]; then
     pinned_ge_ge_skip_patch_entries >/dev/null || return 1
   fi
@@ -843,7 +856,7 @@ pinned_ge_hls_init_config_patch() {
 }
 
 # The FFmpeg thread wake-fd companion (SE4-P9, E6/0064): applied after every other companion except the read-only exports one
-# (SE4-P13 freeze, Q2) and the HLS and RTMP one, which, when pinned, follow it.
+# (SE4-P13 freeze, Q2), the HLS and RTMP one and the late ones, which, when pinned, follow it.
 pinned_ge_wake_fd_patch() {
   local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch"
   [[ -n "${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
@@ -897,13 +910,13 @@ pinned_ge_ffmpeg_exports_patch() {
 }
 
 # PIN_FFMPEG_EXPORTS_BLOBS=<libavformat/path>:<git blob>[,...]: as PIN_FFMPEG_WAKE_FD_BLOBS, the post-image blob of every file the
-# exports companion touches, in sorted path order. These are the files' final blobs, except for a file that the HLS and RTMP
-# companion touches again.
+# exports companion touches, in sorted path order. These are the files' final blobs, except for a file that a later companion
+# touches again.
 pinned_ge_ffmpeg_exports_blob_entries() {
   pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_EXPORTS_BLOBS
 }
 
-# The FFmpeg HLS and RTMP companion: applied after the exports one, as the last.
+# The FFmpeg HLS and RTMP companion: applied after the exports one. Only the late companions, when pinned, follow it.
 pinned_ge_ffmpeg_hls_rtmp_patch() {
   local patch="$PINNED_GE_ROOT/patches/proposed/ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch"
   [[ -n "${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" \
@@ -912,12 +925,39 @@ pinned_ge_ffmpeg_hls_rtmp_patch() {
   printf '%s\n' "$patch"
 }
 
-# PIN_FFMPEG_HLS_RTMP_BLOBS: as PIN_FFMPEG_EXPORTS_BLOBS. This companion is applied last, so these are always final blobs.
+# PIN_FFMPEG_HLS_RTMP_BLOBS: as PIN_FFMPEG_EXPORTS_BLOBS.
 pinned_ge_ffmpeg_hls_rtmp_blob_entries() {
   pinned_ge_ffmpeg_companion_blob_entries PIN_FFMPEG_HLS_RTMP_BLOBS
 }
 
-# Prints "path<TAB>blob" for each entry of the pin key KEY, a list <libavformat/path>:<git blob>[,...] in sorted path order.
+# SE4-P21: the late FFmpeg companions, applied after the HLS and RTMP one, in this order. Each row: KEY of the pin keys
+# PIN_FFMPEG_<KEY>_PATCH_SHA256 and PIN_FFMPEG_<KEY>_BLOBS, name in the records, label in messages, file in patches/proposed.
+# Prints the rows that the loaded pin has (none for an earlier pin), or with "all" every row.
+pinned_ge_ffmpeg_late_companions() {
+  local row sha
+  for row in \
+      $'RTMP_REPLY\trtmp_reply\tRTMP-reply\tffmpeg-rtmp-keep-reading-after-a-failed-reply.patch' \
+      $'HOST_LOOKUP\thost_lookup\thost-lookup\tffmpeg-http-stop-retrying-a-host-that-does-not-exist.patch'; do
+    sha="PIN_FFMPEG_${row%%$'\t'*}_PATCH_SHA256"
+    [[ "${1:-}" != all && -z "${!sha:-}" ]] || printf '%s\n' "$row"
+  done
+}
+
+# Prints the path of the late companion KEY after comparing it with the pin.
+pinned_ge_ffmpeg_late_patch() {
+  local want="$1" key name label file sha="PIN_FFMPEG_${1}_PATCH_SHA256"
+  while IFS=$'\t' read -r key name label file; do
+    [[ "$key" == "$want" ]] || continue
+    [[ "$(pinned_ge_sha256 "$PINNED_GE_ROOT/patches/proposed/$file")" == "${!sha}" ]] \
+      || pinned_ge_fail "FFmpeg $label companion differs from the selected pin" || return 1
+    printf '%s\n' "$PINNED_GE_ROOT/patches/proposed/$file"
+    return 0
+  done < <(pinned_ge_ffmpeg_late_companions)
+  pinned_ge_fail "the selected pin has no FFmpeg companion $want"
+}
+
+# Prints "path<TAB>blob" for each entry of the pin key KEY, a list <path>:<git blob>[,...] in sorted path order. A path is a file
+# in libavformat/, libavformat/tests/ or doc/.
 pinned_ge_ffmpeg_companion_blob_entries() {
   local key="$1"
   [[ -n "${!key:-}" ]] || return 0
@@ -928,13 +968,13 @@ pinned_ge_ffmpeg_companion_blob_entries() {
     || pinned_ge_fail "$key has an empty entry" || return 1
   IFS=, read -r -a entries <<<"$value"
   for entry in "${entries[@]}"; do
-    [[ "$entry" =~ ^(libavformat/[A-Za-z0-9_.-]+):([0-9a-f]{40})$ ]] \
-      || pinned_ge_fail "$key entry is not <libavformat/file>:<git blob>: $entry" || return 1
+    [[ "$entry" =~ ^((libavformat/|libavformat/tests/|doc/)[A-Za-z0-9_.-]+):([0-9a-f]{40})$ ]] \
+      || pinned_ge_fail "$key entry is not <libavformat/file>:<git blob> (or a file in libavformat/tests/ or doc/): $entry" || return 1
     path="${BASH_REMATCH[1]}"
     [[ -z "$previous" || "$previous" < "$path" ]] \
       || pinned_ge_fail "$key is not in strictly ascending path order at: $path" || return 1
     previous="$path"
-    printf '%s\t%s\n' "$path" "${BASH_REMATCH[2]}"
+    printf '%s\t%s\n' "$path" "${BASH_REMATCH[3]}"
   done
 }
 
@@ -969,11 +1009,16 @@ pinned_ge_ffmpeg_exports_option_names() {
   return 0
 }
 
-# The final blob of one libavformat file: that of the last companion which touches it, first the HLS and RTMP one, then the
-# exports one, else DEFAULT (unchanged without them).
+# The final blob of one FFmpeg file: that of the last companion which touches it, first the late ones, then the HLS and RTMP
+# one, then the exports one, else DEFAULT (unchanged without them).
 pinned_ge_ffmpeg_final_blob() {
-  local blob
-  blob="$(pinned_ge_ffmpeg_hls_rtmp_blob "$1")" || return 1
+  local blob='' key rest path late_blob
+  while IFS=$'\t' read -r key rest; do
+    while IFS=$'\t' read -r path late_blob; do
+      [[ "$path" != "$1" ]] || blob="$late_blob"
+    done < <(pinned_ge_ffmpeg_companion_blob_entries "PIN_FFMPEG_${key}_BLOBS")
+  done < <(pinned_ge_ffmpeg_late_companions)
+  [[ -n "$blob" ]] || blob="$(pinned_ge_ffmpeg_hls_rtmp_blob "$1")" || return 1
   [[ -n "$blob" ]] || blob="$(pinned_ge_ffmpeg_exports_blob "$1")" || return 1
   printf '%s\n' "${blob:-$2}"
 }
@@ -1009,6 +1054,11 @@ pinned_ge_ffmpeg_playback_records() {
     printf 'ffmpeg_hls_rtmp_patch_sha256\t%s\nffmpeg_hls_rtmp_blobs\t%s\n' \
       "$PIN_FFMPEG_HLS_RTMP_PATCH_SHA256" "$PIN_FFMPEG_HLS_RTMP_BLOBS"
   fi
+  local key name rest sha blobs
+  while IFS=$'\t' read -r key name rest; do
+    sha="PIN_FFMPEG_${key}_PATCH_SHA256" blobs="PIN_FFMPEG_${key}_BLOBS"
+    printf 'ffmpeg_%s_patch_sha256\t%s\nffmpeg_%s_blobs\t%s\n' "$name" "${!sha}" "$name" "${!blobs}"
+  done < <(pinned_ge_ffmpeg_late_companions)
 }
 
 pinned_ge_require_ffmpeg_playback_state() {
@@ -2327,10 +2377,25 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       || pinned_ge_fail "FFmpeg HLS and RTMP companion audit differs from the pin" || return 1
     while IFS=$'\t' read -r hls_rtmp_path hls_rtmp_blob; do
       expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$hls_rtmp_path" | LC_ALL=C sort -u)"
-      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$hls_rtmp_path")" == "$hls_rtmp_blob" ]] \
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$hls_rtmp_path")" \
+          == "$(pinned_ge_ffmpeg_final_blob "$hls_rtmp_path" "$hls_rtmp_blob")" ]] \
         || pinned_ge_fail "prepared FFmpeg $hls_rtmp_path differs from the HLS and RTMP companion postimage" || return 1
     done < <(pinned_ge_ffmpeg_hls_rtmp_blob_entries)
   fi
+  local late_key late_name late_label late_file late_sha late_blobs late_path late_blob late_names=''
+  while IFS=$'\t' read -r late_key late_name late_label late_file; do
+    late_sha="PIN_FFMPEG_${late_key}_PATCH_SHA256" late_blobs="PIN_FFMPEG_${late_key}_BLOBS" late_names+=" $late_name"
+    pinned_ge_ffmpeg_late_patch "$late_key" >/dev/null || return 1
+    [[ "$(pinned_ge_state_value "$patch_audit" "${late_name}_patch_sha256")" == "${!late_sha}" \
+        && "$(pinned_ge_state_value "$patch_audit" "${late_name}_blobs")" == "${!late_blobs}" ]] \
+      || pinned_ge_fail "FFmpeg $late_label companion audit differs from the pin" || return 1
+    while IFS=$'\t' read -r late_path late_blob; do
+      expected_touched_paths="$(printf '%s\n%s\n' "$expected_touched_paths" "$late_path" | LC_ALL=C sort -u)"
+      [[ "$(pinned_ge_git -C "$source/ffmpeg" hash-object --no-filters -- "$late_path")" \
+          == "$(pinned_ge_ffmpeg_final_blob "$late_path" "$late_blob")" ]] \
+        || pinned_ge_fail "prepared FFmpeg $late_path differs from the $late_label companion postimage" || return 1
+    done < <(pinned_ge_ffmpeg_companion_blob_entries "$late_blobs")
+  done < <(pinned_ge_ffmpeg_late_companions)
   touched_count="$(wc -l <<<"$expected_touched_paths")"
   series_digest="$(pinned_ge_series_digest "$patch_root" "$series")" || return 1
   expected_patch_rows="$(while IFS=$'\t' read -r index entry fix patch_sha \
@@ -2360,7 +2425,7 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       -v hls_init_config="${PIN_FFMPEG_HLS_INIT_CONFIG_PATCH_SHA256:-}" \
       -v wake_fd="${PIN_FFMPEG_WAKE_FD_PATCH_SHA256:-}" \
       -v exports="${PIN_FFMPEG_EXPORTS_PATCH_SHA256:-}" \
-      -v hls_rtmp="${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" \
+      -v hls_rtmp="${PIN_FFMPEG_HLS_RTMP_PATCH_SHA256:-}" -v late_names="$late_names" \
       -v hls_early_seek="${PIN_FFMPEG_HLS_EARLY_SEEK_PATCH_SHA256:-}" '
     BEGIN {
       unique["ffmpeg_security_patch_audit_version"] = 1
@@ -2410,6 +2475,11 @@ pinned_ge_require_prepared_ffmpeg_security_provenance() (
       if (hls_rtmp != "") {
         unique["hls_rtmp_patch_sha256"] = 1
         unique["hls_rtmp_blobs"] = 1
+      }
+      late_count = split(late_names, late, " ")
+      for (i = 1; i <= late_count; i++) {
+        unique[late[i] "_patch_sha256"] = 1
+        unique[late[i] "_blobs"] = 1
       }
     }
     $1 == "patch" {

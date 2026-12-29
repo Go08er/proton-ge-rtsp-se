@@ -3,11 +3,11 @@ let
   release = import ./release.nix;
 in stdenvNoCC.mkDerivation {
   pname = "proton-ge-rtsp-slop-edition";
-  version = "se4-p20.1";
+  version = "se4-p21";
   src = if localArchive != null then localArchive else fetchurl {
     inherit (release) url hash;
   };
-  sourceRoot = "proton-ge-11-19-rtsp-se4-p20.1";
+  sourceRoot = "proton-ge-11-19-rtsp-se4-p21";
   outputs = [ "out" "steamcompattool" ];
   dontConfigure = true;
   dontBuild = true;

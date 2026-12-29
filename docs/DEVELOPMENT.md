@@ -1,22 +1,65 @@
-# SE4-P20.1, the newest pre-release
+# SE4-P21, the newest pre-release
 
-**SE4-P20.1 is SE4-P20 with one repair, for HLS streams that are still being
-recorded (see "For people who have SE4-P20").**
+**SE4-P21 is SE4-P20.1 with three repairs: for HLS streams with a broken
+list, for server names that don't exist, and for RTMP streams that break off
+(see "For people who have SE4-P20.1"). It brings no repair of skips in HLS,
+and films with MP3 sound at 24 kHz or less stay almost silent, with a picture
+that can stand still after a skip, as in SE4-P20.1 and GE-Proton11-19 (see
+"What SE4-P21 does not bring").**
 
-**SE4-P20.1** (build name `proton-ge-11-19-rtsp-se4-p20.1`, tag `se4-p20.1`),
-on GE-Proton11-19, is a GitHub pre-release with its package. **It is not the
-final SE4;** SE4 will be the project's first full release. SE1, SE2 and SE3
-are pre-releases too. Everything the README and SE3's release notes
-([RELEASE.md](../RELEASE.md)) say about SE3 stays true for SE3, and SE3's known
-limits now also name the fault that SE4-P20.1 repairs. SE4-P20.1 replaces
-SE4-P20 on `main`; SE4-P20 replaced SE4-P13. SE4-P20 got no published package.
+**SE4-P21** (build name `proton-ge-11-19-rtsp-se4-p21`, tag `se4-p21`), on
+GE-Proton11-19, is a GitHub pre-release with its package, like SE4-P20.1.
+**It is not the final SE4;** SE4 will be the project's first full release.
+SE1, SE2 and SE3 are pre-releases too. Everything the README and SE3's release
+notes ([RELEASE.md](../RELEASE.md)) say about SE3 stays true for SE3.
+SE4-P21 replaces SE4-P20.1 on `main`; SE4-P20.1 was SE4-P20 with one repair,
+and SE4-P20 got no published package.
 
-SE4-P20.1 has had much less testing than a full release, and it has not been
+SE4-P21 has had much less testing than a full release, and it has not been
 played in any game (see "Testing status"). The tests described on this page
-ran on SE4-P20, unless they say otherwise. How to install it is in
+ran on SE4-P20, unless they name SE4-P20.1 or SE4-P21. How to install it is in
 [INSTALL.md](INSTALL.md).
 
+## For people who have SE4-P20.1
+
+SE4-P21 changes three things, nothing else:
+
+| What | SE4-P20.1 | SE4-P21 | How we know |
+|---|---|---|---|
+| An HLS stream whose best quality has an address that may not be opened (a `file:` address, or an unknown kind of address, in a broken list) | error, nothing plays | a lower quality plays, and skips work | measured in the player, 64 and 32 bit, and in Wine's own tests. If every address is of that kind, the stream still fails, with another error code |
+| An HTTP or HTTPS address whose server name doesn't exist | error after 4.0 seconds | error at once | FFmpeg library only, 18 of 18 cases |
+| An RTMP connection that breaks while our side answers the server | what had already arrived could be lost: 160 of 176 pictures | all 176 pictures, and the right ending | 36 of 36 variants, with and without TLS, on the virtual machine with the package's own FFmpeg library; in the player: not tried by itself |
+
+- **One small step back.** If a server name can't be found at the first try,
+  but starts to exist within the next 4 seconds, SE4-P20.1 found it, and
+  SE4-P21 doesn't. A name server that doesn't answer for a moment is still
+  asked again.
+
+**What you need to do.** Install the SE4-P21 package as described in
+[INSTALL.md](INSTALL.md#se4-p21), or your own build of it, then choose
+`proton-ge-11-19-rtsp-se4-p21` in Steam once, in the game's Compatibility
+menu. SE4-P20.1 can stay installed beside it.
+
+### What SE4-P21 does not bring
+
+**MP3.** Films with MP3 sound at 24 kHz or less stay almost silent, and after a skip their picture can stand
+still, as in SE4-P20.1 and GE-Proton11-19. A repair was
+finished, but our tests found rare cases in which it lost sound that SE4-P20.1
+plays, so it was taken out. It is planned for a later pre-release. See "MP3 sound at 24 kHz or less" under "Known issues".
+
+**HLS.** SE4-P20.1's texts said "a fix is planned for the next version" for several
+HLS faults. SE4-P21 is not that version for any HLS fault. The larger repair
+of skips in HLS was finished, but our own tests found cases in which it was
+worse than SE4-P20.1, so it was taken out again. It is planned for a later
+pre-release.
+
+So everything about skips, advertisements, live starts and the rest of HLS is
+as in SE4-P20.1: SE4-P21 uses the same FFmpeg HLS file, byte for byte. The
+entries under "Known issues" still apply.
+
 ## For people who have SE4-P20
+
+This is the repair that SE4-P20.1 brought. SE4-P21 has it too.
 
 **What was wrong.** HLS streams that are still being recorded, and whose list
 keeps every part from the start of the recording (playlist type EVENT),
@@ -63,17 +106,15 @@ with MPEG-TS parts after 60 minutes, and in recordings 40 and 70 seconds old.
 - Skipping in such a recording, and Stop then Play, still go wrong; see
   "Live HLS recordings: skipping, or Stop then Play" under "Known issues".
 
-**What you need to do.** Install the SE4-P20.1 package as described in
-[INSTALL.md](INSTALL.md#se4-p201), or your own build of it, then choose
-`proton-ge-11-19-rtsp-se4-p20.1` in Steam once, in the game's Compatibility
-menu. SE4-P20 can stay installed beside it.
+**What you needed to do.** Install SE4-P20.1, or now SE4-P21 (see above).
 
 ## What it is
 
 - **Base:** GE-Proton11-19 (SE4-P13 was on GE-Proton11-14). GE's own launcher
   is used unchanged.
-- **Wine:** the project's 76-patch series, applied after GE's own
-  `ge-video-rework`: SE4-P20's 75, then the repair 0140. 53 of SE4-P13's 56
+- **Wine:** the project's 77-patch series, applied after GE's own
+  `ge-video-rework`: SE4-P20's 75, then the repair 0140 (SE4-P20.1), then one
+  new patch, 0141 in `winedmo`, for the HLS address (SE4-P21). 53 of SE4-P13's 56
   patches are carried over; three of them (0003, 0005 and 0072) were adapted
   to the new base. 0046 and 0051 are replaced by new versions (0046b and
   0051b). 0109c (mciavi32) is no longer in the series: GE-Proton11-19 contains
@@ -86,24 +127,26 @@ menu. SE4-P20 can stay installed beside it.
   GE-Proton11-19 brings its own RTMP playback and its own choice of one HLS
   quality; this build uses its own code for both instead. The reason for
   each skip is in the comments at the top of the series file.
-- **FFmpeg:** the four pinned security backports and eleven pinned FFmpeg
-  patches, one of them new. GE-Proton11-19's build already enables FFmpeg's
+- **FFmpeg:** the four pinned security backports and thirteen pinned FFmpeg
+  patches: SE4-P20.1's eleven, one of them new since SE4-P13, and two new in
+  SE4-P21, one for RTMP and one for server names. GE-Proton11-19's build already enables FFmpeg's
   crypto protocol (encrypted HLS) and the RTMP and RTMPS protocols, so the
   project's crypto build patch is no longer applied.
 - **DXVK:** one, the same as in GE-Proton11-19 (see "DXVK").
 
 Files that define it:
 
-- Pin: `config/ge-proton11-19-se4-p20.env`
-- Series: `patches/series-ge-proton11-19-se4-p20-release` (76 entries). The
+- Pin: `config/ge-proton11-19-se4-p21.env`
+- Series: `patches/series-ge-proton11-19-se4-p21-release` (77 entries). The
   first 68 patches are in `patches/ge-proton11-18-se4-p20/` (the directory
-  name is historical), the last eight, 0133 to 0140, in
-  `patches/ge-proton11-19-se4-p20/`. 0140 is the repair of SE4-P20.1.
-- List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p20.tsv`
+  name is historical), the next eight, 0133 to 0140, in
+  `patches/ge-proton11-19-se4-p20/`. 0140 is the repair of SE4-P20.1. The last,
+  0141, is SE4-P21's, in `patches/ge-proton11-19-se4-p21/`.
+- List of the finished Wine files: `config/wine-files-ge-proton11-19-se4-p21.tsv`
 - Manifests: `config/ge-build-contrib-ba902cca-full-ge.tsv` (15 build inputs),
   `config/ge-media-cleanup-ba902cca.tsv` and
   `release-manifests/GE-Proton11-19.manifest.tsv`
-- Build script: `scripts/build-se4-p20.sh`
+- Build script: `scripts/build-se4-p21.sh`
 
 FFmpeg patch files named by the pin:
 
@@ -118,16 +161,20 @@ FFmpeg patch files named by the pin:
 - `patches/proposed/ffmpeg-enable-aac-parser.patch`
 - `patches/proposed/ffmpeg-wake-blocking-network-waits-with-a-thread-wake-fd.patch`
 - `patches/proposed/ffmpeg-export-http-resource-size-and-hls-playlist-end.patch`
-- New: `patches/proposed/ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch`
+- `patches/proposed/ffmpeg-hls-empty-playlists-and-cookies-rtmp-clean-close.patch`
+  (new since SE4-P13)
+- New in SE4-P21: `patches/proposed/ffmpeg-rtmp-keep-reading-after-a-failed-reply.patch`
+- New in SE4-P21: `patches/proposed/ffmpeg-http-stop-retrying-a-host-that-does-not-exist.patch`
   (applied last)
 
-The new FFmpeg patch is written by this project; it is not an upstream FFmpeg
-commit. No longer applied:
+These FFmpeg patches that are new since SE4-P13 are written by this project;
+they are not upstream FFmpeg commits. No longer applied:
 `patches/ffmpeg-build/ge-proton11-9/0001-ffmpeg-enable-crypto-protocol-for-AES-128-HLS.patch`.
 
 The SE4-P13 files (its pin, series, launcher patches and the second-DXVK build
-module) stay in the repository; SE4-P20.1 doesn't use them. The shared scripts
-in `scripts/` now accept only SE4-P20.1's pin. The older shared scripts are kept
+module) stay in the repository; SE4-P21 doesn't use them. SE4-P20.1's pin,
+series and build script (`scripts/build-se4-p20.sh`) stay too, and the shared
+scripts in `scripts/` accept SE4-P21's pin and SE4-P20.1's. The older shared scripts are kept
 in `compat/before-se4-p20/`, and `scripts/build-se3.sh`,
 `scripts/build-se4-p6.sh`, `scripts/build-se4-p7.sh` and
 `scripts/build-se4-p13.sh` use them. With them, the preparation checks of
@@ -143,7 +190,7 @@ This build itself has not been played in VRChat yet.
 ## How to build it
 
 ```sh
-scripts/build-se4-p20.sh --work-dir /srv/proton-build/se4-p20
+scripts/build-se4-p21.sh --work-dir /srv/proton-build/se4-p21
 ```
 
 One call fetches and checks the pinned inputs, makes the Wine receipt itself
@@ -151,7 +198,7 @@ One call fetches and checks the pinned inputs, makes the Wine receipt itself
 be made beforehand; `--fresh-setup-receipt FILE` still uses a given one. The
 work directory must not exist yet and must be outside every home directory.
 The host tools, the disk space, the options and what to do after a failure
-are in [BUILDING.md](BUILDING.md#build-se4-p201-main). `nix run
+are in [BUILDING.md](BUILDING.md#build-se4-p21-main). `nix run
 .#build-from-source` runs the same script; SE3 is built from the `se3` tag.
 
 ## Changes since SE4-P13
@@ -173,7 +220,8 @@ This list names what the patches of this build change compared with SE4-P13. Whe
 
 - RTMP and RTMPS live streams now open and play.
 - For RTMPS, the server's certificate must be trusted and must match the server's name.
-- If the connection is lost, the player first plays what had already arrived and then reports an error. This doesn't hold if the server only goes silent; see "Known issues".
+- If the connection is lost, the player first plays what had already arrived, except for the last pictures (see "Known issues"), and then reports an error. This doesn't hold if the server only goes silent; see "Known issues".
+- New in SE4-P21: this now also holds when the connection breaks while our side answers the server. Before, what had already arrived could be lost there: 160 of 176 pictures. Now all 176 come, with the right ending, in 36 of 36 variants with and without TLS (on the virtual machine, with the package's own FFmpeg library). In the player this case was not tried by itself. When the connection simply breaks, the finished package left out the last 0.2 seconds of the film on the virtual machine, GE-Proton11-19 3.7 seconds. On a laptop with 14 cores it lost about 0.6 seconds; see "Known issues".
 - Only one RTMP server was tried, MediaMTX.
 
 **HLS streams with several qualities: one quality is chosen**
@@ -215,6 +263,17 @@ This list names what the patches of this build change compared with SE4-P13. Whe
 
 - A stream whose length isn't known now starts where it was opened, as in GE-Proton11-19. SE4-P13 had the fault that this repairs; see "For people who have SE4-P20".
 
+**HLS: a best quality that may not be opened (new in SE4-P21)**
+
+- If a broken HLS list gives the best quality an address that may not be opened, such as a `file:` address or an unknown kind of address, a lower quality now plays, and skips work.
+- Before, the stream gave an error and nothing played.
+- If every quality has such an address, the stream still fails, now with another error code.
+
+**A server name that doesn't exist gives its error at once (new in SE4-P21)**
+
+- An HTTP or HTTPS address whose server name doesn't exist now gives its error at once, not after 4.0 seconds (18 of 18 cases, FFmpeg library).
+- If a name can't be found at the first try and starts to exist within the next 4 seconds, SE4-P21 doesn't find it; SE4-P20.1 did.
+
 **HLS: empty playlists and cookies**
 
 - An HLS stream whose sound or picture list has no parts yet no longer crashes the program. Such a list is skipped.
@@ -250,7 +309,7 @@ This build is based on GE-Proton11-19; SE4-P13 was based on GE-Proton11-14. GE-P
 
 ## Known issues
 
-Where this section gives a measurement of this build, it was made on SE4-P20 unless it names SE4-P20.1; SE4-P20.1 adds only patch 0140. First what a viewer can meet in ordinary use. Then rare cases that can stop playback, hang, crash, lose sound or pictures, or show a wrong picture. Then a short group for programs that read or process videos themselves. Other rare points are listed below, under "Known limits".
+Where this section gives a measurement of this build, it was made on SE4-P20 unless it names SE4-P20.1 or SE4-P21; SE4-P20.1 adds only patch 0140, and SE4-P21 adds the three repairs in "For people who have SE4-P20.1". The HLS entries are unchanged in SE4-P21 (see "What SE4-P21 does not bring"). First what a viewer can meet in ordinary use. Then rare cases that can stop playback, hang, crash, lose sound or pictures, or show a wrong picture. Then a short group for programs that read or process videos themselves. Other rare points are listed below, under "Known limits".
 
 ### What a viewer can meet
 
@@ -260,6 +319,15 @@ Where this section gives a measurement of this build, it was made on SE4-P20 unl
 - The picture itself comes about as fast: at most 0.06 seconds later in one test video, and earlier in another.
 - This was measured with and without a graphics card.
 
+**Joining a film that is already running: the skip can get lost**
+
+- If a program calls Play and sets the time right after it, as soon as the film reports that it is ready, the skip can get lost. The film then plays from its beginning, although the program is told that the skip was done.
+- Measured on 29 December with a test player, over a fast local connection, half with an MP4 film and half with HLS in 2-second pieces: the skip was lost in 36 of 200 runs on SE4-P21 and in 36 of 200 on SE4-P20.1. GE-Proton11-19 lost none of 200, so it is better here.
+- If the program sets the time before Play, or already when the film's details are known, nothing was lost (0 of 40 runs for each build, film and order of calls).
+- This can happen when you join a VRChat world in which a film is already running. It was not tested in VRChat, and we don't know which video players call in this order.
+- The cause: the first start of the film overwrites the skip. So skipping again should help; this follows from the cause and was not tested by itself.
+- A repair is planned.
+
 **HLS videos with several qualities: a skip can land a few seconds after the chosen place**
 
 - In some HLS videos that offer several qualities, a skip can land at the next key picture (a point the video can start playing from) instead of the place you chose, often 2 to 5 seconds later.
@@ -267,7 +335,7 @@ Where this section gives a measurement of this build, it was made on SE4-P20 unl
 - It depends on how the video was made, so in a given video it happens at every such skip or never. It also happens in a stream that is still being recorded.
 - GE-Proton11-19 does the same.
 - In the video tested side by side, SE4-P13 and SE3 landed at the right place and this build 1 to 2 seconds late. SE4-P13 and SE3 play the first entry in the list, and this build plays the best one up to 1080p. In this video the list named the same video twice, once shifted by a hair, and only the entry this build chose had the fault.
-- A fix is planned for the next version.
+- A fix is planned. It is not in SE4-P21; see "What SE4-P21 does not bring".
 
 **Some HLS videos start a few seconds in**
 
@@ -275,14 +343,14 @@ Where this section gives a measurement of this build, it was made on SE4-P20 unl
 - Or the video shows that picture as a still image until the sound gets there.
 - GE-Proton11-19 does the same or begins even later.
 - In the video tested side by side, SE4-P13 and SE3 began at the start, for the same reason as above: they play the first entry in the list.
-- A fix is planned for the next version.
+- A fix is planned.
 
 **Live HLS recordings: skipping, or Stop then Play**
 
 These are HLS streams that are still being recorded and whose list keeps every part from the start, as in "For people who have SE4-P20".
 
-- A skip in such a recording with MPEG-TS parts, once it is older than about a minute, goes near the beginning of the recording instead of the chosen place, and the time shown is about 26 hours too high. Playback goes on at once. Measured with a skip back on SE4-P20, SE4-P13 and SE3, and with a skip 4 seconds ahead on SE4-P20.1 and SE4-P20 (8-minute recording). With fMP4 parts, the same skip lands at the right place with the right time, but only after about 5.1 seconds. GE-Proton11-19 ignores such skips and plays on. A fix is planned for the next version.
-- Stop, then Play, in such a recording 8 minutes old (measured with the media source alone): with MPEG-TS parts, playback starts again from the beginning of the recording, with the time about 26 hours too high. With fMP4 parts, nothing arrives within 5 seconds. SE4-P20 does exactly the same; GE-Proton11-19 plays on after 1.1 seconds. This fault is old, and SE4-P20.1 doesn't repair it. A fix for the wrong time and the wrong place is planned for the next version.
+- A skip in such a recording with MPEG-TS parts, once it is older than about a minute, goes near the beginning of the recording instead of the chosen place, and the time shown is about 26 hours too high. Playback goes on at once. Measured with a skip back on SE4-P20, SE4-P13 and SE3, and with a skip 4 seconds ahead on SE4-P20.1 and SE4-P20 (8-minute recording). With fMP4 parts, the same skip lands at the right place with the right time, but only after about 5.1 seconds. GE-Proton11-19 ignores such skips and plays on. A fix is planned.
+- Stop, then Play, in such a recording 8 minutes old (measured with the media source alone): with MPEG-TS parts, playback starts again from the beginning of the recording, with the time about 26 hours too high. With fMP4 parts, nothing arrives within 5 seconds. SE4-P20 does exactly the same; GE-Proton11-19 plays on after 1.1 seconds. This fault is old; SE4-P20.1 and SE4-P21 don't repair it. In SE4-P21, Stop then Play was not worse than in SE4-P20.1 in four cases. A fix for the wrong time and the wrong place is planned.
 - Pause, then Play, isn't affected: in the test, playback went on at the place where it was paused.
 
 **Live HLS with sound in a list of its own: the start can stand still or rush**
@@ -296,24 +364,31 @@ These are HLS streams that are still being recorded and whose list keeps every p
 
 - In an HLS stream that is still being recorded, a skip to the newest part can show no new picture for a while: about 5 seconds with 2-second parts in an older test, about 8 seconds with 4-second parts in the side-by-side test. In the older test the stream then played on normally. In the side-by-side test, the player waited for more data again after about a second (24 pictures); the test ended about 2 seconds later, so we don't know when it would have gone on. This was the same on all three builds, in every run.
 - Where SE4-P13 and SE3 were tested, they waited just as long. GE-Proton11-19 ignores such a skip and plays on at the old place.
-- A skip to the very last pictures of such a recording, tested 0.06 seconds before its end, with one quality and parts of 4 or 6 seconds, stops playback with an error (`c00d36e5`): in 8 of 8 runs on SE4-P20 and 8 of 8 on SE4-P13. GE-Proton11-19 ignored the skip in 8 of 8. With two qualities it didn't happen, nor with parts of 2 seconds. How far from the end this reaches isn't known yet. SE3 wasn't tested. A fix is planned for the next version.
+- A skip to the very last pictures of such a recording, tested 0.06 seconds before its end, with one quality and parts of 4 or 6 seconds, stops playback with an error (`c00d36e5`): in 8 of 8 runs on SE4-P20 and 8 of 8 on SE4-P13. GE-Proton11-19 ignored the skip in 8 of 8. With two qualities it didn't happen, nor with parts of 2 seconds. How far from the end this reaches isn't known yet. SE3 wasn't tested. A fix is planned.
 - With several qualities and 2-second parts, the same skip didn't stop playback: this build showed a picture after 0.7 seconds, but from the next part, so 0.06 seconds after the chosen place. Playback then paused once for about 0.4 seconds, some 7 seconds later. GE-Proton11-19 ignored this skip too and played on until it reached the place, about 4.9 seconds later. With one quality and 2-second parts, this build also needed about 4.9 seconds.
 - In a test of the FFmpeg library, not of the player, a skip into about the last 0.1 seconds of the newest part waited until the next part arrived: about 2 seconds with 2-second parts and about 6 seconds with 6-second parts. If the stream stops for good at that moment, no picture comes until the next skip (known from reading the source). GE-Proton11-19 waits too or ignores the skip.
 
-**Twitch: the time shown jumps after an advertisement**
+**Twitch: the time shown jumps during or after an advertisement**
 
-- When the programme comes back after an advertisement, the time shown jumps forward by about as long as the channel had been live: about 13 hours in a live test, about 6 hours with a recorded advertisement. The picture goes on.
+- When the programme comes back after an advertisement, the time shown jumps forward by about as long as the channel had been live: about 13 hours in a live test, about 6 hours with a recorded advertisement. In a live test of SE4-P21 it jumped by about 20 hours already when the advertisements began, and stayed there. The picture goes on.
 - SE3 and GE-Proton11-19 show the right time after it, but their picture stands still during the advertisement; GE-Proton11-19's hadn't come back 46 seconds after the programme had. SE4-P20 does the same as this build.
 - The cause: the advertisement's clock starts at 0, and our builds don't take back the shift they add for it. It is in our builds since SE4-P3.
 - A repair is planned.
 
 **Live RTMP streams: the end can be cut short or lost**
 
-- When an ordinary live RTMP stream breaks off, this build loses about 0.17 seconds more of the last picture than GE-Proton11-19, and neither loses sound.
-- It loses less in two cases: 0.21 to 0.25 seconds of picture, where GE-Proton11-19 loses 3.5 to 3.8 seconds when a lot of video had already reached the player, and 2.75 seconds when playback was paused as the connection broke.
+- When a live RTMP stream breaks off, the player loses the last pictures that had already arrived, and about as much sound. Measured on 29 December in 64 bit, on a laptop with 14 cores given to the player, with a film of 25 pictures a second and the connection reset after about 11 seconds: SE4-P21 lost 0.60 to 0.64 seconds of picture and 0.54 to 0.63 seconds of sound (four runs), SE4-P20.1 0.64 and 0.62 to 0.63 seconds, GE-Proton11-19 0.08 seconds of picture and no sound. It made no difference whether the line was as fast as the film or most of the film had arrived early.
+- How much is lost depends on the computer. Our H.264 decoder uses one thread per processor core, at most 16 in 64 bit and 4 in 32 bit, and each thread holds one picture back. When the stream breaks off, those pictures are thrown away. With 2 cores, SE4-P21 lost 0.16 seconds of picture and 0.15 seconds of sound (one run; SE4-P20.1 0.12 and 0.06). On 16 cores it is probably about 0.7 seconds, and at 50 or 60 pictures a second about half as long; both are calculated, not measured. 32 bit loses less: 0.22 seconds on an MP4 film, measured on a later test build with the same decoder.
+- SE4-P20.1's notes said that it loses about 0.17 seconds more picture than GE-Proton11-19 and no sound. That number was too small, probably because it came from runs with fewer threads. SE4-P20.1 itself loses as much as SE4-P21.
+- In those older runs, this build lost 0.21 to 0.25 seconds of picture where GE-Proton11-19 lost 3.5 to 3.8 seconds when a lot of video had already reached the player, and 2.75 seconds when playback was paused as the connection broke. In the runs of 29 December, GE-Proton11-19 lost 0.08 seconds even when most of the film had arrived early; its loss varied between runs.
 - If the server goes silent for 15 seconds instead of closing the connection, the last seconds that had already arrived are not played (known from reading the source, not seen in a test).
 - The end can be reported up to about half a second later than in GE-Proton11-19, and after a lost connection the player gets a network error where GE-Proton11-19 reports a normal end.
-- A fix for the lost end is planned for the next version.
+- SE4-P21 repairs one cause of a lost end: a connection that breaks while our side answers the server (see "For people who have SE4-P20.1"). The points above stay.
+
+**Films over HTTP and live RTSP streams that break off: the end is cut short**
+
+- A film over HTTP that breaks off loses its last pictures for the same reason, under the same conditions: SE4-P21 lost 0.62 seconds of picture and 0.02 seconds of sound with an MP4 film, and 0.64 seconds of picture and no sound with a TS film (one run each). SE4-P20.1 lost as much; GE-Proton11-19 lost 0.10 and 0.08 seconds of picture, and the same sound.
+- A live RTSP stream that breaks off loses 2.64 seconds of picture and 2.70 seconds of sound on SE4-P21 and SE4-P20.1 alike; GE-Proton11-19 loses nothing (one run each, line as fast as the film).
 
 **Live RTMP streams: after a dropout, the picture can come back late or stand still**
 
@@ -357,7 +432,8 @@ These are HLS streams that are still being recorded and whose list keeps every p
 - If a web server accepts the connection for an HLS playlist and then never answers, the player reports an error after about 30 seconds.
 - If the program closes the player during that time, closing can take up to about 27 seconds.
 - GE-Proton11-19 reported no error within 120 seconds in this case, and had not finished closing after 160 seconds.
-- A missing playlist still gives an error at once. An unknown server name, a refused connection or a "503" answer gives one after about 4 seconds, where GE-Proton11-19 reports it at once.
+- A missing playlist still gives an error at once. A refused connection or a "503" answer gives one after about 4 seconds, where GE-Proton11-19 reports it at once.
+- An unknown server name gives its error at once since SE4-P21 (FFmpeg library, 18 of 18 cases). In SE4-P20.1 it came after 4.0 seconds. A name that starts to exist within those 4 seconds is no longer found.
 
 **An error answer labelled as compressed can keep the player busy**
 
@@ -372,9 +448,9 @@ These are HLS streams that are still being recorded and whose list keeps every p
 
 **HLS: a broken list can keep a stream from playing**
 
-- If a broken HLS list gives the chosen quality an address that can't be opened at all, no other quality is tried and the stream doesn't play. GE-Proton11-19 and SE4-P13 leave that quality out and play another.
-- If the chosen quality's own list loads but its parts fail, no other quality is tried either. By reading of the source, GE-Proton11-19 and SE4-P13 don't play the stream in that case either.
-- Both cases are known from reading the source and haven't been seen in a test.
+- If the chosen quality's own list loads but its parts fail, no other quality is tried, and the stream doesn't play. By reading of the source, GE-Proton11-19 and SE4-P13 don't play the stream in that case either.
+- This is known from reading the source and hasn't been seen in a test.
+- The other case of this entry, a best quality whose address may not be opened, is repaired in SE4-P21: a lower quality plays.
 
 **Live streams that start with only sound or only picture**
 
@@ -388,10 +464,14 @@ These are HLS streams that are still being recorded and whose list keeps every p
 - A video with sound plays on, but may report the wrong speed.
 - It needs specific timing and is unlikely when one video plays at a time.
 
-**MP3 sound at 24 kHz or less: the video plays almost silent**
+**MP3 sound at 24 kHz or less: the video plays almost silent, and after a skip the picture can stand still**
 
-- A video whose MP3 sound has a sample rate of 24 kHz or less plays almost without sound. This was measured with an ordinary film in the player.
-- SE4-P13 and SE3 do the same. GE-Proton11-19 has the same code; it was not measured there.
+- A video whose MP3 sound has a sample rate of 24 kHz or less plays one block of sound, about 0.05 seconds, and then nothing. The picture plays.
+- After a skip, the picture can stand still at the new place, and the time shown with it. No error is reported. At 24 kHz this happened in all four skips, in one of them only after about 1 more second. At 22.05, 11.025 and 8 kHz the picture mostly played on without sound, but stood still in one of three skips at each rate.
+- A plain MP3 file at 24 kHz, without a picture, plays about 0.05 seconds of sound, then runs through its 20 seconds in under 3 seconds and reports the end.
+- Measured on 29 December in the player, 64 bit, with MKV films (H.264 picture, 320 x 180) of 12 to 20 seconds over a local line. SE4-P21 has SE4-P20.1's MP3 decoder unchanged. Films with 48 kHz MP3 and files with 44.1 kHz MP3 play right, skips too.
+- GE-Proton11-19 does the same: 22.05 and 24 kHz films play one block of sound, after a skip no new picture came at all, and the 24 kHz file runs through too. SE4-P13 and SE3 were measured almost silent as well; skips weren't measured there.
+- A repair is planned for a later pre-release.
 
 **When the sound stops: sound device, sound server and silence**
 
@@ -425,7 +505,9 @@ These are HLS streams that are still being recorded and whose list keeps every p
 
 ## Testing status
 
-The full account is in [TESTING.md](TESTING.md#testing-of-se4-p20). Everything in this list ran on SE4-P20, not on SE4-P20.1. The tests of the repair in SE4-P20.1, 177 runs in four sets, had no hang and no error; they are described in [TESTING.md](TESTING.md#testing-of-se4-p201), with the check of the finished package and one live Twitch run of 14 min 59 s. In short:
+The tests of SE4-P21 are in [TESTING.md](TESTING.md#testing-of-se4-p21): 40 films in 64 and in 32 bit against SE4-P20.1, nothing worse and two films that now play; Wine's own test `mfplat` `network` without a failure, in 64 and 32 bit; the finished package, seven sets on the virtual machine, all passed, with no crash and no hang; Twitch live, one run of 6 min 43 s without an error or a hang, but with the known jump of the time shown. Everything in HLS uses the same FFmpeg HLS file as SE4-P20.1, so its results still apply there.
+
+The full account of the older tests is in [TESTING.md](TESTING.md#testing-of-se4-p20). Everything in this list ran on SE4-P20, not on SE4-P20.1 or SE4-P21. The tests of the repair in SE4-P20.1, 177 runs in four sets, had no hang and no error; they are described in [TESTING.md](TESTING.md#testing-of-se4-p201), with the check of the finished package and one live Twitch run of 14 min 59 s. In short:
 
 - **All tests but one short series ran on one virtual machine that draws
   without a graphics card.** The short series: film starts over HTTP on a
@@ -472,7 +554,7 @@ The limits below apply to this build. Those that SE4-P13 already listed are stil
 
 - **MP3 decoded by a program itself.** In our tests the times of the sound are right at full and half rate, apart from a possible small shift of the first block (see the next point). At a quarter of the rate, with ten frames handed over at a time and a time given only with the first, the sound can come up to about 0.6 s early. SE4-P13 and SE3 put the sound about 2 to 2.6 s early in every case tested, because they start at 0 instead of the time the program gives. By reading of the source, a program that gives a time with only some of its data can get times after a skip that ignore the skip; GE-Proton11-19 never uses the times such a program gives.
 - **MP3 at 24 kHz or less, and at half or a quarter of the rate.** The first block of sound is dated slightly late: 26 ms at 22.05 kHz, at most 72 ms by calculation. At half or a quarter of the rate, also at 44.1 and 48 kHz, it can be up to about 80 ms, by calculation; this is new in this build.
-- **HLS lists that are incomplete or broken.** An empty sound list is skipped; if there is no other sound, opening fails on purpose. If the list doesn't name the codecs and picture size of every quality, it is opened whole: a first part that can't be loaded then ends the opening, and the length comes from the first quality only. If the chosen quality's address can't be opened at all, or its own list loads but its parts fail, the stream doesn't play (see "Known issues"). Only the sound group of the chosen quality is kept; all languages in that group stay. All by reading of the source.
+- **HLS lists that are incomplete or broken.** An empty sound list is skipped; if there is no other sound, opening fails on purpose. If the list doesn't name the codecs and picture size of every quality, it is opened whole: a first part that can't be loaded then ends the opening, and the length comes from the first quality only. If the chosen quality's own list loads but its parts fail, the stream doesn't play (see "Known issues"). If the best quality's address may not be opened at all, a lower quality plays (new in SE4-P21). Only the sound group of the chosen quality is kept; all languages in that group stay. All by reading of the source.
 - **A failed read without the error flag.** When a synchronous read fails because the request for a sample failed, the call returns the failure but doesn't set `MF_SOURCE_READERF_ERROR`.
 - **Sound about 2 s off after a skip.** A gap of just over 2 s in one track can be taken out of that track after a skip, so the sound can end up about 2 s away from the picture. The size in this build was not measured.
 - **Reading a track that is turned off** gives an error at once, also if the track is turned off before its read has begun. A program that stops at any error could stop playing (see "Known issues").
@@ -489,6 +571,6 @@ The limits below apply to this build. Those that SE4-P13 already listed are stil
 
 The audio renderer prints a line on the `mfplat` channel when a call to the
 audio driver is slow: a WARN from 100 ms, an ERR from one second. SE4-P13's
-lines for slow application callbacks and engine-lock holds are not in SE4-P20.1.
+lines for slow application callbacks and engine-lock holds are not in SE4-P21.
 When reporting a problem, run with `WINEDEBUG=warn+mfplat` and read
 [TESTING.md](TESTING.md) first for what to redact.
